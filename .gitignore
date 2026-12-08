@@ -42,3 +42,14 @@ tmp/
 docs/AI_ARCHITECTURE_AUDIT.md
 docs/PROJECT_SCOPE.md
 docs/WORKLOG.md
+
+# Local environment variants, database sidecars and generated caches
+.env.*
+!.env.example
+.flaskenv.*
+/app/data/data.sqlite-*
+/app/data/*.db-wal
+/app/data/*.db-shm
+/app/data/habit_embeddings*.pkl
+/app/data/habit_embeddings*.npz
+/app/data/uploads/
