@@ -62,7 +62,7 @@ def test_gate_mysql_ddl_and_downgrade_are_offline_explicit():
     child(FLOW + """
 import io
 from unittest.mock import patch
-migration=ScriptDirectory.from_config(config()).get_revision(v.HEAD_REVISION).module
+migration=ScriptDirectory.from_config(config()).get_revision(v.GATE_REVISION).module
 output=io.StringIO()
 with Operations.context(MigrationContext.configure(dialect_name='mysql',
         opts={'as_sql':True,'literal_binds':True,'output_buffer':output})):
@@ -149,6 +149,83 @@ def test_mysql_preflight_reflection_logic_offline(mutation):
     with patch.object(migration.sa, 'inspect', return_value=inspector):
         if mutation:
             with pytest.raises(RuntimeError, match='agent_gate_migration_preflight_failed'):
+                migration.validate_previous_schema(connection)
+        else:
+            migration.validate_previous_schema(connection)
+
+
+@pytest.mark.parametrize('mutation', [None, 'view', 'checks', 'cascade', 'index', 'auto'])
+def test_report_mysql_preflight_reflection_logic_offline(mutation):
+    """Reflection logic only, not a live MySQL compatibility result."""
+    spec = importlib.util.spec_from_file_location(
+        'report_revision_offline', validation.ROOT / 'migrations/versions' / validation.REPORT_FILE)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    inspector = Mock(default_schema_name='dailydot_test')
+    inspector.get_table_names.return_value = list(migration.PREVIOUS)
+    inspector.get_view_names.return_value = ['unknown'] if mutation == 'view' else []
+
+    def columns(name):
+        values = []
+        for key, kind, nullable in migration.PREVIOUS[name]['columns']:
+            if kind.startswith('VARCHAR'):
+                dtype = sa.String(int(kind[8:-1]))
+            else:
+                dtype = {'INTEGER': sa.Integer, 'DATE': sa.Date, 'TIME': sa.Time, 'TEXT': sa.Text,
+                         'BOOLEAN': sa.Boolean, 'BIGINT': sa.BigInteger, 'DATETIME': sa.DateTime, 'JSON': sa.JSON}[kind]()
+            auto = key == 'id' and name != 'conversations'
+            if mutation == 'auto' and name == 'users' and key == 'id':
+                auto = False
+            values.append({'name': key, 'type': dtype, 'nullable': nullable,
+                           'default': None, 'autoincrement': auto})
+        return values
+
+    def indexes(name):
+        row = migration.PREVIOUS[name]
+        values = [{'name': key, 'unique': unique, 'column_names': cols}
+                  for key, unique, cols in row['indexes']]
+        values += [{'name': key, 'unique': True, 'column_names': cols} for key, cols in row['uniques']]
+        if mutation == 'index' and name == 'users':
+            values.append({'name': 'unknown', 'unique': False, 'column_names': ['id']})
+        return values
+
+    def checks(name):
+        values = [{'name': key, 'sqltext': '(' + sql + ')'} for key, sql in migration.PREVIOUS[name]['checks']]
+        if mutation == 'checks' and name == 'chat_turns':
+            values[0]['sqltext'] = "status IN ('pending','completed','failed','interrupted','extra')"
+        return values
+
+    def foreign(name):
+        return [{'name': key or name + '_ibfk_1', 'constrained_columns': cols, 'referred_table': parent,
+                 'referred_columns': target, 'options': {'ondelete': 'RESTRICT' if mutation == 'cascade'
+                                                                     else opts.get('ondelete', 'RESTRICT')}}
+                for key, cols, parent, target, opts in migration.PREVIOUS[name]['foreign']]
+
+    inspector.get_columns.side_effect = columns
+    inspector.get_pk_constraint.side_effect = lambda name: {'constrained_columns': migration.PREVIOUS[name]['pk']}
+    inspector.get_indexes.side_effect = indexes
+    inspector.get_unique_constraints.side_effect = lambda name: [
+        {'name': i['name'], 'column_names': i['column_names']} for i in indexes(name) if i['unique']]
+    inspector.get_check_constraints.side_effect = checks
+    inspector.get_foreign_keys.side_effect = foreign
+    connection = Mock(dialect=mysql.dialect())
+
+    def execute(statement):
+        sql = str(statement)
+        if sql == 'SELECT VERSION()':
+            return Mock(scalar_one=lambda: '8.0.46')
+        if sql == 'SELECT gate_key,lock_version FROM agent_admission_gate':
+            return Mock(all=lambda: [('global', 0)])
+        if 'SCHEMATA' in sql:
+            return Mock(scalar_one=lambda: 'utf8mb4')
+        rows = [(migration.down_revision,)] if sql.startswith('SELECT version_num') else [
+            ('InnoDB', 'utf8mb4') for _ in migration.PREVIOUS]
+        return Mock(all=lambda: rows, scalar_one=lambda: 0)
+
+    connection.execute.side_effect = execute
+    with patch.object(migration.sa, 'inspect', return_value=inspector):
+        if mutation:
+            with pytest.raises(RuntimeError, match='report_task_migration_preflight_failed'):
                 migration.validate_previous_schema(connection)
         else:
             migration.validate_previous_schema(connection)

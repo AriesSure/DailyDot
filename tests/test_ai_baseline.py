@@ -1072,3 +1072,61 @@ class TestAIFallbackLogging:
                 assert "每天早上跑步" not in msg, "User text leaked into log"
                 assert "Every day this week" not in msg, "Tool arg value leaked into log"
         assert found_rejected, "Expected ai.parse.rejected log entry"
+
+
+class TestRecommendServiceBoundary:
+    @pytest.mark.parametrize("goal", [None, 1, 1.5, True, False, [], {}])
+    def test_invalid_goal_calls_neither_search_nor_llm(self, goal):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from app.ai.service import recommend_habits
+        search, chat = Mock(), Mock()
+        with pytest.raises(ValueError, match="Goal must be a string"):
+            recommend_habits(goal, SimpleNamespace(available=True, chat=chat),
+                             SimpleNamespace(search=search))
+        search.assert_not_called()
+        chat.assert_not_called()
+
+    @pytest.mark.parametrize("goal", ["", " ", "\t", "\n", "\u3000\xa0\t"])
+    def test_blank_goal_calls_neither_search_nor_llm(self, goal):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from app.ai.service import recommend_habits
+        search, chat = Mock(), Mock()
+        assert recommend_habits(goal, SimpleNamespace(available=True, chat=chat),
+                                SimpleNamespace(search=search)) == ([], "vector")
+        search.assert_not_called()
+        chat.assert_not_called()
+
+    def test_no_match_skips_llm(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from app.ai.service import recommend_habits
+        search, chat = Mock(return_value=[]), Mock()
+        assert recommend_habits("跑步", SimpleNamespace(available=True, chat=chat),
+                                SimpleNamespace(search=search)) == ([], "vector")
+        search.assert_called_once_with("跑步", k=5)
+        chat.assert_not_called()
+
+    def test_encode_failure_remains_an_error(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from app.ai.service import recommend_habits
+        search = Mock(side_effect=RuntimeError("synthetic encode failure"))
+        chat = Mock()
+        with pytest.raises(RuntimeError, match="synthetic encode failure"):
+            recommend_habits("跑步", SimpleNamespace(available=True, chat=chat),
+                             SimpleNamespace(search=search))
+        chat.assert_not_called()
+
+    def test_unavailable_llm_keeps_all_candidates_and_text(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from app.ai.service import recommend_habits
+        search, chat = Mock(return_value=FIXED_CANDIDATES), Mock()
+        suggestions, source = recommend_habits(
+            "  阅读  ", SimpleNamespace(available=False, chat=chat), SimpleNamespace(search=search))
+        assert source == "vector"
+        assert [item["name"] for item in suggestions] == [item["name"] for item in FIXED_CANDIDATES]
+        search.assert_called_once_with("  阅读  ", k=5)
+        chat.assert_not_called()

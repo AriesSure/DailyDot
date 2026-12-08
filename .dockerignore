@@ -33,3 +33,23 @@ htmlcov/
 
 # ── Temp card images (will be mounted volume) ───────────────
 app/static/cards/tmp/
+
+# Local environments, credentials and acceptance artifacts
+.venv/
+venv/
+env/
+.env.*
+.flaskenv.*
+logs/
+*.log
+work/
+evidence/
+*.db
+*.db-*
+app/data/uploads/
+app/data/habit_embeddings*.pkl
+app/data/habit_embeddings*.npz
+.cache/
+model-cache/
+models-cache/
+huggingface/

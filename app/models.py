@@ -261,3 +261,61 @@ class ChatMessage(db.Model):
                 raise ValueError('chat_invalid_tool_calls') from None
             seen.add(cid)
         return value
+
+
+class ReportTask(db.Model):
+    """Persisted weekly-report request; execution is owned by a future service."""
+    __tablename__ = 'report_tasks'
+    __table_args__ = (
+        sa.PrimaryKeyConstraint('id', name='pk_report_tasks'),
+        sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_report_tasks_user', ondelete='RESTRICT'),
+        sa.UniqueConstraint('user_id', 'request_id', name='uq_report_tasks_request'),
+        sa.Index('ix_report_tasks_owner_created', 'user_id', 'created_at', 'id'),
+        sa.Index('ix_report_tasks_owner_period_status', 'user_id', 'period_start', 'period_end', 'status'),
+        sa.CheckConstraint(
+            "status IN ('pending','running','completed','failed','interrupted') "
+            "AND length(status) = length(trim(status))", name='ck_report_tasks_status'),
+        sa.CheckConstraint(
+            "source IN ('statistics','llm') AND length(source) = length(trim(source))",
+            name='ck_report_tasks_source'),
+        sa.CheckConstraint('period_end >= period_start', name='ck_report_tasks_period'),
+        {'mysql_engine': 'InnoDB'},
+    )
+    id: so.Mapped[str] = so.mapped_column(sa.String(32), default=lambda: uuid4().hex)
+    user_id: so.Mapped[int] = so.mapped_column(sa.Integer, nullable=False)
+    request_id: so.Mapped[str] = so.mapped_column(sa.String(32), nullable=False)
+    request_digest: so.Mapped[str] = so.mapped_column(sa.String(64), nullable=False)
+    period_start: so.Mapped[date] = so.mapped_column(sa.Date, nullable=False)
+    period_end: so.Mapped[date] = so.mapped_column(sa.Date, nullable=False)
+    status: so.Mapped[str] = so.mapped_column(
+        sa.String(16, collation='utf8mb4_bin').with_variant(sa.String(16, collation='BINARY'), 'sqlite'),
+        default='pending', nullable=False)
+    stats_snapshot: so.Mapped[dict] = so.mapped_column(sa.JSON(none_as_null=True), nullable=False)
+    report_content: so.Mapped[Optional[str]] = so.mapped_column(sa.Text, nullable=True)
+    source: so.Mapped[Optional[str]] = so.mapped_column(
+        sa.String(16, collation='utf8mb4_bin').with_variant(sa.String(16, collation='BINARY'), 'sqlite'),
+        nullable=True)
+    error_code: so.Mapped[Optional[str]] = so.mapped_column(sa.String(64), nullable=True)
+    execution_token: so.Mapped[Optional[str]] = so.mapped_column(sa.String(32), nullable=True)
+    created_at: so.Mapped[datetime] = so.mapped_column(ChatUTCDateTime(), default=chat_utcnow, nullable=False)
+    started_at: so.Mapped[Optional[datetime]] = so.mapped_column(ChatUTCDateTime(), nullable=True)
+    finished_at: so.Mapped[Optional[datetime]] = so.mapped_column(ChatUTCDateTime(), nullable=True)
+
+    @so.validates('id', 'request_id', 'request_digest', 'execution_token')
+    def validate_hex(self, key, value):
+        if key == 'execution_token' and value is None:
+            return None
+        size = 64 if key == 'request_digest' else 32
+        if type(value) is not str or len(value) != size or any(c not in '0123456789abcdef' for c in value):
+            raise ValueError('report_invalid_hex_identifier')
+        return value
+
+    @so.validates('stats_snapshot')
+    def validate_snapshot(self, key, value):
+        if type(value) is not dict:
+            raise ValueError('report_invalid_snapshot')
+        try:
+            # Detach the submitted JSON data from the caller's mutable dictionary.
+            return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
+        except (TypeError, ValueError):
+            raise ValueError('report_invalid_snapshot') from None

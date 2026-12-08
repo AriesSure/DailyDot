@@ -718,3 +718,82 @@ with patch.object(v.tempfile, 'TemporaryDirectory', track_directory):
 assert not hasattr(handled, '__notes__')
 assert not created[0].exists() and not v._OWNED
 """)
+
+
+@pytest.mark.parametrize('mutation', [
+    'CREATE TABLE unexpected_report_object(id INTEGER)',
+    'CREATE INDEX unexpected_report_index ON users(id)',
+    "UPDATE agent_admission_gate SET gate_key='other'",
+    'ALTER TABLE chat_turns ADD COLUMN unexpected TEXT',
+    'DROP INDEX ix_conversations_owner_updated',
+])
+def test_gate_to_report_unknown_state_rejected_before_any_ddl(mutation):
+    child(BOOT + f"""
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from alembic.operations import Operations
+from alembic.migration import MigrationContext
+from app.extensions import db
+import sqlalchemy as sa
+with v.create_temporary_sqlite_target() as t, v.SQLiteBoundary(t):
+    app=v.create_minimal_migration_app(t)
+    cfg=Config(str(v.ROOT/'migrations/alembic.ini'))
+    cfg.set_main_option('script_location',str(v.ROOT/'migrations'))
+    with app.app_context():
+        command.upgrade(cfg,v.GATE_REVISION)
+    with sqlite3.connect(str(t.path)) as c:
+        c.execute('PRAGMA ignore_check_constraints=ON')
+        c.executescript({mutation!r}); c.commit(); before=tuple(c.iterdump())
+    with patch.object(command,'upgrade') as upgrade:
+        try:
+            v.run_alembic_upgrade(t,app)
+        except v.MigrationValidationError:
+            pass
+        else:
+            raise AssertionError('unsafe admission accepted')
+        upgrade.assert_not_called()
+    # The migration also independently rejects direct Alembic invocation.
+    migration=ScriptDirectory.from_config(cfg).get_revision(v.HEAD_REVISION).module
+    with app.app_context(), db.engine.connect() as connection:
+        writes=[]
+        def capture(conn,cursor,statement,parameters,context,executemany):
+            if statement.lstrip().upper().startswith(('CREATE','ALTER','DROP','INSERT','UPDATE','DELETE')):
+                writes.append(statement)
+        sa.event.listen(connection,'before_cursor_execute',capture)
+        with Operations.context(MigrationContext.configure(connection)):
+            try:
+                migration.upgrade()
+            except RuntimeError as error:
+                assert str(error)=='report_task_migration_preflight_failed'
+            else:
+                raise AssertionError('direct unsafe upgrade accepted')
+        assert writes==[]
+    with sqlite3.connect(str(t.path)) as c:
+        assert tuple(c.iterdump())==before
+""")
+
+
+def test_report_enum_literal_case_is_part_of_exact_ddl_signature():
+    child(BOOT + """
+with v.create_temporary_sqlite_target() as t, v.SQLiteBoundary(t):
+    app=v.create_minimal_migration_app(t)
+    v.run_alembic_upgrade(t,app)
+    with sqlite3.connect(str(t.path)) as c:
+        ddl=c.execute("SELECT sql FROM sqlite_master WHERE name='report_tasks'").fetchone()[0]
+        indexes=c.execute("SELECT sql FROM sqlite_master WHERE tbl_name='report_tasks' AND type='index' AND sql IS NOT NULL").fetchall()
+        c.execute('DROP TABLE report_tasks')
+        c.execute(ddl.replace("'pending'", "'PENDING'"))
+        for statement, in indexes:
+            c.execute(statement)
+        c.commit(); before=tuple(c.iterdump())
+    with patch.object(command,'upgrade') as upgrade:
+        try:
+            v.run_alembic_upgrade(t,app)
+        except v.MigrationValidationError:
+            pass
+        else:
+            raise AssertionError('changed literal admitted')
+        upgrade.assert_not_called()
+    with sqlite3.connect(str(t.path)) as c:
+        assert tuple(c.iterdump())==before
+""")

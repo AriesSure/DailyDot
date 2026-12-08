@@ -11,7 +11,8 @@ from app.agent.service import ConfiguredModel
 from app.agent.tools import AgentError
 
 
-ENV = {'LLM_API_KEY': 'synthetic-never-real', 'LLM_BASE_URL': m.BASES[0], 'LLM_MODEL': m.MODEL}
+ENV = {'LLM_API_KEY': 'synthetic-never-real', 'LLM_BASE_URL': m.BASES[0], 'LLM_MODEL': 'deepseek-chat',
+       'AGENT_LLM_MODEL': m.MODEL}
 
 
 @pytest.mark.parametrize('args,code', [
@@ -30,8 +31,8 @@ def test_cli_refuses_without_authorization_or_key(monkeypatch, capsys, args, cod
 @pytest.mark.parametrize('key,value', [
     ('LLM_BASE_URL', 'http://api.deepseek.com'),
     ('LLM_BASE_URL', 'https://unknown.invalid'), ('LLM_BASE_URL', m.BASES[0]+'?key=secret'),
-    ('LLM_MODEL', 'unapproved-model'), ('LLM_API_KEY', ''),
-    ('LLM_MODEL', 'deepseek-chat'), ('LLM_BASE_URL', m.BASES[0]+'/v1')])
+    ('AGENT_LLM_MODEL', 'unapproved-model'), ('LLM_API_KEY', ''),
+    ('AGENT_LLM_MODEL', 'deepseek-chat'), ('LLM_BASE_URL', m.BASES[0]+'/v1')])
 def test_unapproved_config_is_rejected(key, value):
     with pytest.raises(m.SmokeError):
         m.configuration({**ENV, key: value})
@@ -593,3 +594,74 @@ def test_association_simultaneous_distinct_results_never_cross_ids(association_e
     assert len(e.current['tool_results']) == outcomes.count('recorded')
     # An out-of-order attempt may be rejected. This does not certify thread safety
     # for identical duplicate calls, which are supported ONLY in the serial graph.
+
+
+@pytest.mark.parametrize('legacy_model', ['deepseek-chat', 'legacy-test-model'])
+@pytest.mark.parametrize('agent_model', [None, 'deepseek-flash'])
+def test_smoke_model_configuration_is_independent(legacy_model, agent_model):
+    env = {**ENV, 'LLM_MODEL': legacy_model}
+    if agent_model is None:
+        del env['AGENT_LLM_MODEL']
+    else:
+        env['AGENT_LLM_MODEL'] = agent_model
+    assert m.configuration(env) == (m.BASES[0], 'deepseek-flash')
+
+
+@pytest.mark.parametrize('legacy_model', ['deepseek-chat', 'legacy-test-model'])
+@pytest.mark.parametrize('agent_model', [None, 'deepseek-flash'])
+def test_suite_allows_legacy_model_before_smoke_sdk(monkeypatch, legacy_model, agent_model):
+    from app.ai import llm_client
+    for key, value in {**ENV, 'LLM_MODEL': legacy_model}.items():
+        monkeypatch.setenv(key, value)
+    if agent_model is None:
+        monkeypatch.delenv('AGENT_LLM_MODEL')
+    else:
+        monkeypatch.setenv('AGENT_LLM_MODEL', agent_model)
+    monkeypatch.setattr(llm_client, '_llm', None)
+    sdk = Mock(side_effect=RuntimeError('offline_sdk_sentinel'))
+    backend = Mock()
+    monkeypatch.setattr(m, 'sdk_client', sdk)
+    monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', backend)
+    budget = m.Budget()
+    with pytest.raises(RuntimeError, match='^offline_sdk_sentinel$'):
+        m.run_suite(m.BASES[0], budget, offline=True)
+    assert llm_client.get_llm().model == legacy_model
+    assert budget.stage == 'sdk_init' and budget.total == 0
+    sdk.assert_called_once()
+    backend.assert_not_called()
+
+
+@pytest.mark.parametrize('model', ['deepseek-chat', 'unapproved-model'])
+def test_bad_agent_model_cli_refuses_before_suite_sdk_or_http(monkeypatch, capsys, model):
+    for key, value in {**ENV, 'LLM_MODEL': m.MODEL, 'AGENT_LLM_MODEL': model}.items():
+        monkeypatch.setenv(key, value)
+    original_suite = m.run_suite
+    suite, sdk, backend = Mock(), Mock(), Mock()
+    monkeypatch.setattr(m, 'run_suite', suite)
+    monkeypatch.setattr(m, 'sdk_client', sdk)
+    monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', backend)
+    assert m.main(['--execute-paid-smoke', '--approved-profile', 'deepseek-official']) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result['error_code'] == 'model_not_approved' and result['requests'] == 0
+    suite.assert_not_called()
+    budget = m.Budget()
+    with pytest.raises(m.SmokeError, match='^model_not_approved$'):
+        original_suite(m.BASES[0], budget, offline=True)
+    assert budget.total == 0
+    sdk.assert_not_called()
+    backend.assert_not_called()
+
+
+@pytest.mark.parametrize('field,value', [('base_url', 'https://other.invalid'), ('api_key', 'different-synthetic')])
+def test_suite_retains_shared_key_and_base_consistency(monkeypatch, field, value):
+    from app.ai import llm_client
+    for key, item in ENV.items():
+        monkeypatch.setenv(key, item)
+    old = SimpleNamespace(base_url=m.BASES[0], api_key=ENV['LLM_API_KEY'], model='deepseek-chat')
+    setattr(old, field, value)
+    monkeypatch.setattr(llm_client, 'get_llm', lambda: old)
+    sdk = Mock()
+    monkeypatch.setattr(m, 'sdk_client', sdk)
+    with pytest.raises(m.SmokeError, match='^configuration_changed$'):
+        m.run_suite(m.BASES[0], m.Budget(), offline=True)
+    sdk.assert_not_called()

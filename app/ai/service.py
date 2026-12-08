@@ -7,6 +7,8 @@ DD-TASK-006: privacy-safe fallback logging.
 import json
 import logging
 import math
+import html
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 from app.extensions import db
@@ -151,6 +153,11 @@ _RAG_MIN_COSINE_SCORE = 0.25
 
 def recommend_habits(goal: str, llm, vector_store) -> tuple[list[object], str]:
     """RAG-powered habit recommendation."""
+    if not isinstance(goal, str):
+        raise ValueError("Goal must be a string")
+    if not goal.strip():
+        return [], "vector"
+
     candidates = vector_store.search(goal, k=5)
 
     if not candidates:
@@ -303,3 +310,248 @@ def generate_report_text(stats: dict, report_type: str, tone: str, llm) -> str:
     except Exception as exc:
         _log.info("ai.report.fallback reason=llm_exception error_type=%s", type(exc).__name__)
         return _fallback_report(stats)
+
+
+@dataclass(frozen=True)
+class ReportResult:
+    """Plain generation outcome; no ORM or SDK objects cross this boundary."""
+    content: str | None
+    source: str | None
+    error_code: str | None
+
+
+def _valid_weekly_statistics(stats):
+    if type(stats) is not dict or "top_habit" not in stats:
+        return False
+    integer_keys = ("period_days", "habit_count", "total_records", "recorded_days",
+                    "unrecorded_days", "longest_recorded_streak")
+    if any(type(stats.get(key)) is not int or stats[key] < 0 for key in integer_keys):
+        return False
+    try:
+        start = date.fromisoformat(stats.get("start_date", ""))
+        end = date.fromisoformat(stats.get("end_date", ""))
+    except (TypeError, ValueError):
+        return False
+    if (start.weekday() != 0 or (end - start).days != 6 or stats["period_days"] != 7
+            or stats.get("timezone") != "Asia/Shanghai"
+            or stats["recorded_days"] + stats["unrecorded_days"] != 7
+            or not 0 <= stats["longest_recorded_streak"] <= stats["recorded_days"] <= 7):
+        return False
+    habits = stats.get("habits")
+    if type(habits) is not list or len(habits) != stats["habit_count"]:
+        return False
+    ids = set()
+    for item in habits:
+        if (type(item) is not dict or type(item.get("habit_id")) is not int or item["habit_id"] <= 0
+                or item["habit_id"] in ids or type(item.get("name")) is not str
+                or type(item.get("record_count")) is not int or not 0 <= item["record_count"] <= 7):
+            return False
+        ids.add(item["habit_id"])
+    total = sum(item["record_count"] for item in habits)
+    if (total != stats["total_records"] or not stats["recorded_days"] <= total
+            or (total == 0) != (stats["recorded_days"] == 0)
+            or (total > 0 and stats["longest_recorded_streak"] == 0)
+            or any(item["record_count"] > stats["recorded_days"] for item in habits)):
+        return False
+    ranked = sorted(habits, key=lambda item: (-item["record_count"], item["habit_id"]))
+    expected_top = ranked[0] if total else None
+    return stats.get("top_habit") == expected_top
+
+
+def _report_literal(text):
+    """Keep habit names as one escaped text line, not Markdown instructions."""
+    text = " ".join(text.split())
+    escaped = "".join("\\" + char if char in "\\`*_{}[]()#+-.!|>~" else char for char in text)
+    return html.escape(escaped, quote=True)
+
+
+def generate_weekly_statistics_report(stats: dict) -> ReportResult:
+    """Generate factual Markdown only; never query a database or invoke a model."""
+    if not _valid_weekly_statistics(stats):
+        return ReportResult(None, None, "report_stats_invalid")
+    lines = [
+        "# 纯统计周报", "",
+        f"统计期间：{stats['start_date']} 至 {stats['end_date']}（Asia/Shanghai，含起止日）", "",
+        "本报告由数据库统计直接生成，未使用 LLM 分析。",
+        "统计基于采集时仍存在的习惯及其打卡记录，不是提交时的完整历史快照。", "",
+        f"- 当前习惯数量：{stats['habit_count']}",
+        f"- 期间打卡记录总数：{stats['total_records']}",
+        f"- 有打卡记录日期：{stats['recorded_days']} 天",
+        f"- 无打卡记录日期：{stats['unrecorded_days']} 天",
+        f"- 最长连续有记录天数：{stats['longest_recorded_streak']} 天（用户整体，跨习惯去重）", "",
+        "## 各习惯记录",
+    ]
+    for item in sorted(stats["habits"], key=lambda item: item["habit_id"]):
+        lines.append(f"- {_report_literal(item['name'])}：{item['record_count']} 条打卡记录")
+    if not stats["habits"]:
+        lines.append("暂无当前习惯。")
+    top = stats["top_habit"]
+    if top is None:
+        lines.extend(["", "期间没有打卡记录，暂无记录最多的习惯。"])
+    else:
+        lines.extend(["", f"期间记录最多的习惯：{_report_literal(top['name'])}（{top['record_count']} 条）。",
+                      "并列时按习惯 ID 升序选择。"])
+    lines.extend(["", "无记录仅表示数据库未记录，不表示用户未完成现实活动。",
+                  "打卡记录数不代表现实活动次数，也不衡量各习惯的目标达成情况。"])
+    return ReportResult("\n".join(lines), "statistics", None)
+
+
+# Async statistics-only reporting. Each database phase owns its short Session.
+class ReportTaskError(ValueError):
+    """Public fixed error code and HTTP status, never an internal exception."""
+
+    def __init__(self, code, status=400):
+        self.code = code
+        self.status = status
+        super().__init__(code)
+
+
+def _report_identifier(value):
+    return (type(value) is str and len(value) == 32
+            and all(char in '0123456789abcdef' for char in value))
+
+
+def _weekly_request_digest(user_id):
+    import hashlib
+    payload = {'owner': user_id, 'kind': 'weekly_statistics', 'version': 1}
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True,
+        separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def _report_task_data(task):
+    def stamp(value):
+        return value.isoformat() if value is not None else None
+
+    success = task.status == 'completed'
+    return dict(
+        task_id=task.id,
+        status='succeeded' if success else task.status,
+        period_start=task.period_start.isoformat(),
+        period_end=task.period_end.isoformat(),
+        created_at=stamp(task.created_at), started_at=stamp(task.started_at),
+        finished_at=stamp(task.finished_at),
+        report_content=task.report_content if success else None,
+        stats=task.stats_snapshot if success else None,
+        source=task.source if success else None,
+        error_code=('report_failed' if task.error_code not in {
+            None, 'report_publish_failed', 'report_generation_failed'}
+            else task.error_code),
+    )
+
+
+def read_weekly_report_task(engine, user_id, task_id):
+    import sqlalchemy as sa
+    from sqlalchemy.orm import Session
+    from app.models import ReportTask
+
+    if not _report_identifier(task_id):
+        raise ReportTaskError('report_not_found', 404)
+    with Session(engine) as session:
+        task = session.scalar(sa.select(ReportTask).where(
+            ReportTask.id == task_id, ReportTask.user_id == user_id))
+        if task is None:
+            raise ReportTaskError('report_not_found', 404)
+        return _report_task_data(task)
+
+
+def submit_weekly_report_task(engine, user_id, request_id, celery,
+                              reference_date):
+    import sqlalchemy as sa
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm import Session
+    from app.models import ReportTask, chat_utcnow
+    from app.services.statistics_service import get_previous_complete_week
+
+    if not _report_identifier(request_id):
+        raise ReportTaskError('request_id_invalid')
+    if celery is None:
+        raise ReportTaskError('report_async_disabled', 503)
+    start, end = get_previous_complete_week(reference_date)
+    digest = _weekly_request_digest(user_id)
+    with Session(engine) as session:
+        task = session.scalar(sa.select(ReportTask).where(
+            ReportTask.user_id == user_id,
+            ReportTask.request_id == request_id))
+        if task is None:
+            task = ReportTask(
+                user_id=user_id, request_id=request_id,
+                request_digest=digest, period_start=start, period_end=end,
+                status='pending', stats_snapshot={},
+            )
+            session.add(task)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                task = session.scalar(sa.select(ReportTask).where(
+                    ReportTask.user_id == user_id,
+                    ReportTask.request_id == request_id))
+                if task is None:
+                    raise ReportTaskError(
+                        'report_storage_failed', 503) from None
+        if task.request_digest != digest:
+            raise ReportTaskError('request_conflict', 409)
+        task_id, pending = task.id, task.status == 'pending'
+    # No SQL transaction or Session is held while communicating with Redis.
+    if pending:
+        try:
+            celery.send_task('dailydot.weekly_report', args=[task_id],
+                             task_id=task_id, ignore_result=True, retry=False)
+        except Exception:
+            with Session(engine) as session, session.begin():
+                session.execute(sa.update(ReportTask).where(
+                    ReportTask.id == task_id, ReportTask.status == 'pending'
+                ).values(status='failed', error_code='report_publish_failed',
+                         finished_at=chat_utcnow()))
+            # A racing Worker may already own or have finished the task;
+            # the failed publication response never overwrites its state.
+            raise ReportTaskError('report_publish_failed', 503) from None
+    return read_weekly_report_task(engine, user_id, task_id)
+
+
+def execute_weekly_report_task(engine, task_id):
+    import sqlalchemy as sa
+    from sqlalchemy.orm import Session
+    from uuid import uuid4
+    from app.models import ReportTask, User, chat_utcnow
+    from app.services.statistics_service import get_period_habit_stats
+
+    if not _report_identifier(task_id):
+        raise ReportTaskError('report_task_invalid')
+    token = uuid4().hex
+    with Session(engine) as session, session.begin():
+        claimed = session.execute(sa.update(ReportTask).where(
+            ReportTask.id == task_id, ReportTask.status == 'pending'
+        ).values(status='running', execution_token=token,
+                 started_at=chat_utcnow(), error_code=None)).rowcount
+        if claimed != 1:
+            return
+        task = session.get(ReportTask, task_id)
+        owner, start, end = task.user_id, task.period_start, task.period_end
+    try:
+        with Session(engine) as session:
+            if session.get(User, owner) is None:
+                raise ValueError('report_owner_missing')
+            stats = get_period_habit_stats(session, owner, start, end)
+        # Query transaction is closed before deterministic Markdown generation.
+        result = generate_weekly_statistics_report(stats)
+        if (result.error_code or not result.content
+                or result.source != 'statistics'):
+            raise ValueError('report_generation_failed')
+        with Session(engine) as session, session.begin():
+            session.execute(sa.update(ReportTask).where(
+                ReportTask.id == task_id, ReportTask.status == 'running',
+                ReportTask.execution_token == token,
+            ).values(status='completed', stats_snapshot=stats,
+                     report_content=result.content, source=result.source,
+                     error_code=None, finished_at=chat_utcnow()))
+    except Exception:
+        # Fenced failure preserves a newer execution or committed success.
+        with Session(engine) as session, session.begin():
+            session.execute(sa.update(ReportTask).where(
+                ReportTask.id == task_id, ReportTask.status == 'running',
+                ReportTask.execution_token == token,
+            ).values(status='failed', error_code='report_generation_failed',
+                     finished_at=chat_utcnow()))
+        _log.warning('weekly_report_failed task_id=%s', task_id)

@@ -2,6 +2,8 @@
 
 from datetime import date, timedelta
 
+import sqlalchemy as sa
+
 from app.extensions import db
 from app.models import Habit, Record, Todo
 
@@ -81,3 +83,65 @@ def get_annual_data(habit_id, year):
             'daily_status': daily_status,
         })
     return monthly_data
+
+
+def get_previous_complete_week(reference_date: date) -> tuple[date, date]:
+    """Resolve the previous Monday-Sunday using an explicit Shanghai calendar date."""
+    if type(reference_date) is not date:
+        raise ValueError("reference_date must be a date without time")
+    try:
+        this_monday = reference_date - timedelta(days=reference_date.weekday())
+        end = this_monday - timedelta(days=1)
+        return end - timedelta(days=6), end
+    except OverflowError:
+        raise ValueError("reference_date has no representable previous week") from None
+
+
+def get_period_habit_stats(session, user_id: int, start_date: date, end_date: date) -> dict:
+    """Read one complete calendar week; caller owns the Session and transaction.
+
+    Dates are Shanghai calendar dates, matching Record.checkin_date (a SQL DATE).
+    The snapshot describes habits still present when queried, not historic ownership.
+    Suppress autoflush for these SELECTs; this is not a database read-only permission.
+    """
+    if type(user_id) is not int or user_id <= 0:
+        raise ValueError("user_id must be a positive integer")
+    if type(start_date) is not date or type(end_date) is not date:
+        raise ValueError("period boundaries must be dates without time")
+    if start_date.weekday() != 0 or (end_date - start_date).days != 6:
+        raise ValueError("period must be one complete Monday-Sunday week")
+
+    with session.no_autoflush:
+        habits = session.execute(sa.select(Habit.id, Habit.habit_name).where(
+            Habit.user_id == user_id).order_by(Habit.id)).all()
+        records = session.execute(sa.select(Record.habit_id, Record.checkin_date).join(
+            Habit, Habit.id == Record.habit_id).where(
+                Habit.user_id == user_id,
+                Record.checkin_date >= start_date,
+                Record.checkin_date <= end_date)).all()
+
+    counts = {habit.id: 0 for habit in habits}
+    days = set()
+    for record in records:
+        counts[record.habit_id] += 1
+        days.add(record.checkin_date)
+    items = [{"habit_id": habit.id, "name": habit.habit_name,
+              "record_count": counts[habit.id]} for habit in habits]
+    longest = current = 0
+    previous = None
+    for day in sorted(days):
+        current = current + 1 if previous is not None and (day - previous).days == 1 else 1
+        longest = max(longest, current)
+        previous = day
+    # items are already ordered by id; max keeps the first item on a tie.
+    top = max(items, key=lambda item: item["record_count"], default=None)
+    if top is not None and top["record_count"] == 0:
+        top = None
+    return {
+        "timezone": "Asia/Shanghai", "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(), "period_days": 7,
+        "habit_count": len(items), "habits": items,
+        "total_records": len(records), "recorded_days": len(days),
+        "unrecorded_days": 7 - len(days), "longest_recorded_streak": longest,
+        "top_habit": dict(top) if top is not None else None,
+    }

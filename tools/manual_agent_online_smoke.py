@@ -197,9 +197,10 @@ def configuration(env):
         raise SmokeError('key_missing')
     if env.get('LLM_BASE_URL') not in BASES:
         raise SmokeError('target_not_approved')
-    if env.get('LLM_MODEL') != MODEL:
+    model = env.get('AGENT_LLM_MODEL', MODEL)
+    if model != MODEL:
         raise SmokeError('model_not_approved')
-    return env['LLM_BASE_URL'], env['LLM_MODEL']
+    return env['LLM_BASE_URL'], model
 
 
 class Budget:
@@ -309,8 +310,9 @@ def run_suite(base, budget, *, offline=False):
                               Habit.user_id == a.id).all()])
             evidence.document['synthetic_data_created_at'] = created_date.isoformat()
         budget.stage = 'llm_configuration'
+        configured_base, _ = configuration(os.environ)
         llm = get_llm()
-        if llm.base_url != base or llm.model != MODEL or llm.api_key != os.environ['LLM_API_KEY']:
+        if configured_base != base or llm.base_url != base or llm.api_key != os.environ['LLM_API_KEY']:
             raise SmokeError('configuration_changed')
         budget.stage = 'sdk_init'
         with sdk_client(os.environ['LLM_API_KEY'], base, budget, [h.id for h in habits]) as sdk:

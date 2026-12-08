@@ -359,3 +359,375 @@ def test_expected_database_grants_are_accepted():
 def test_excessive_or_ambiguous_grants_rejected(grants):
     with pytest.raises(RuntimeError):
         validate_grants(grants)
+
+
+# Container cases below never call a real resolver, socket, or database.
+CONTAINER = dict(ENV, TEST_DATABASE_PROFILE='github-container-mysql',
+                 TEST_DATABASE_URL=MYSQL.replace('127.0.0.1', 'mysql'))
+PEER = ('172.23.0.2', 3306)
+
+
+def dns_row(address=PEER, family=socket.AF_INET):
+    return (family, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', address)
+
+
+@pytest.mark.parametrize('profile,host', [
+    ('github-runner-mysql', '127.0.0.1'),
+    ('github-container-mysql', 'mysql'),
+])
+def test_explicit_profiles_use_shared_exact_configuration(profile, host):
+    env = dict(CONTAINER, TEST_DATABASE_PROFILE=profile,
+               TEST_DATABASE_URL=make_url(MYSQL).set(host=host))
+    assert mysql_ci_url(env).host == host
+
+
+@pytest.mark.parametrize('change', [
+    {'TEST_DATABASE_PROFILE': ''}, {'TEST_DATABASE_PROFILE': 'unknown'},
+    {'TEST_DATABASE_PROFILE': 'github-runner-mysql'},
+    {'GITHUB_ACTIONS': ''}, {'GITHUB_ACTIONS': 'false'},
+    {'TEST_DATABASE_ALLOW_MYSQL': ''},
+    *[{'TEST_DATABASE_URL': make_url(CONTAINER['TEST_DATABASE_URL']).set(**value)}
+      for value in ({'host': '127.0.0.1'}, {'host': 'remote.invalid'},
+                    {'host': '8.8.8.8'}, {'host': '172.23.0.2'},
+                    {'port': 3307}, {'database': 'production'},
+                    {'username': 'root'}, {'drivername': 'mysql'},
+                    {'password': ''}, {'query': {'charset': 'utf8mb4'}},
+                    {'query': {'unix_socket': '/fake'}},
+                    {'query': {'host': 'remote.invalid'}},
+                    {'query': {'charset': ('utf8mb4', 'utf8mb4')}})],
+])
+def test_container_bad_configuration_precedes_any_io(monkeypatch, change):
+    resolver = Mock(side_effect=AssertionError('resolver forbidden'))
+    engine = Mock(side_effect=AssertionError('engine forbidden'))
+    driver = Mock(side_effect=AssertionError('driver forbidden'))
+    monkeypatch.setattr(socket, 'getaddrinfo', resolver)
+    monkeypatch.setattr('sqlalchemy.create_engine', engine)
+    monkeypatch.setattr(pymysql.connections.Connection, 'connect', driver)
+    with pytest.raises(RuntimeError) as exc:
+        mysql_ci_url(dict(CONTAINER, **change))
+    assert 'fake-ci-password' not in str(exc.value)
+    resolver.assert_not_called()
+    engine.assert_not_called()
+    driver.assert_not_called()
+
+
+def test_container_missing_profile_and_generic_url_cannot_select_target():
+    env = dict(CONTAINER)
+    del env['TEST_DATABASE_PROFILE']
+    with pytest.raises(RuntimeError):
+        mysql_ci_url(env)
+    assert mysql_ci_url(dict(CONTAINER, DATABASE_URL='unapproved')).host == 'mysql'
+
+
+@pytest.fixture
+def container_guard(monkeypatch):
+    for key, value in CONTAINER.items():
+        monkeypatch.setenv(key, value)
+    backend = SimpleNamespace(dns=[], tcp=[], drivers=[], engines=[],
+                              rows=[dns_row()], failure=None, action=None)
+
+    class FakeEngine:
+        url = make_url(CONTAINER['TEST_DATABASE_URL'])
+
+        def __init__(self):
+            self.pool = object()
+
+    engine = FakeEngine()
+    connection = fake_mysql(host='mysql')
+
+    def resolver(*args):
+        backend.dns.append(args)
+        if isinstance(backend.rows, Exception):
+            raise backend.rows
+        return backend.rows
+
+    def tcp(sock, address):
+        backend.tcp.append(address)
+
+    def create(address, *args, **kwargs):
+        info = socket.getaddrinfo(*address, 0, socket.SOCK_STREAM)[0]
+        socket.socket.connect(fake_socket(info[0], info[1]), info[4])
+        return 'fake-connected'
+
+    def driver(conn):
+        backend.drivers.append(conn)
+        if backend.action is not None:
+            backend.action()
+        result = socket.create_connection((conn.host, conn.port), 1)
+        if backend.failure:
+            raise backend.failure
+        return result
+
+    def engine_connect(instance):
+        backend.engines.append(instance)
+        return pymysql.connections.Connection.connect(connection)
+
+    monkeypatch.setattr(socket, 'getaddrinfo', resolver)
+    monkeypatch.setattr(socket.socket, 'connect', tcp)
+    monkeypatch.setattr(socket.socket, 'connect_ex', tcp)
+    monkeypatch.setattr(socket, 'create_connection', create)
+    monkeypatch.setattr(Engine, 'connect', engine_connect)
+    monkeypatch.setattr(Engine, 'raw_connection', engine_connect)
+    monkeypatch.setattr(pymysql.connections.Connection, 'connect', driver)
+    boundary = NetworkBoundary()
+    boundary.install(monkeypatch)
+    return SimpleNamespace(boundary=boundary, backend=backend, engine=engine,
+                           connection=connection, resolver=resolver)
+
+
+def assert_no_container_lease(boundary):
+    assert boundary._engine_scope.get() is None
+    assert boundary._driver_scope.get() is None
+
+
+def test_container_driver_dns_numeric_tcp_and_pinning(container_guard):
+    c = container_guard
+    assert Engine.connect(c.engine) == 'fake-connected'
+    c.backend.rows = [dns_row(('172.23.0.99', 3306))]
+    assert Engine.raw_connection(c.engine) == 'fake-connected'
+    assert c.backend.tcp == [PEER, PEER]
+    assert len(c.backend.drivers) == len(c.backend.engines) == 2
+    assert c.backend.dns == [('mysql', 3306, socket.AF_INET,
+                              socket.SOCK_STREAM, socket.IPPROTO_TCP, 0)]
+    assert_no_container_lease(c.boundary)
+    with pytest.raises(AssertionError):
+        socket.socket.connect(fake_socket(), PEER)
+
+
+@pytest.mark.parametrize('rows', [
+    [], [dns_row(), dns_row(('172.23.0.3', 3306))],
+    [dns_row(('::1', 3306), socket.AF_INET6)],
+    *[[dns_row((ip, 3306))] for ip in
+      ('8.8.8.8', '127.0.0.1', '0.0.0.0', '224.0.0.1',
+       '240.0.0.1', '100.64.0.1', '169.254.1.2', '192.0.2.1')],
+    [dns_row(('172.23.0.2', 3307))],
+    [(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP, '', PEER)],
+    RuntimeError('SYNTHETIC_SECRET_DNS_MESSAGE'),
+])
+def test_container_dns_rejection_is_safe_and_releases_scopes(container_guard, rows):
+    c = container_guard
+    c.backend.rows = rows
+    with pytest.raises(RuntimeError, match='^mysql_ci_connection_failed$') as exc:
+        Engine.connect(c.engine)
+    assert 'SYNTHETIC_SECRET' not in str(exc.value)
+    assert c.backend.tcp == []
+    assert len(c.backend.dns) == len(c.backend.drivers) == 1
+    assert_no_container_lease(c.boundary)
+
+
+def test_container_duplicate_identical_dns_rows_are_one_peer(container_guard):
+    c = container_guard
+    c.backend.rows = [dns_row(), dns_row()]
+    assert Engine.connect(c.engine) == 'fake-connected'
+    assert c.backend.tcp == [PEER]
+
+
+@pytest.mark.parametrize('action', [
+    lambda: socket.socket.connect(fake_socket(), ('172.23.0.99', 3306)),
+    lambda: socket.getaddrinfo('remote.invalid', 3306),
+    lambda: socket.getaddrinfo('mysql', 3307),
+    lambda: socket.getaddrinfo('mysql', 3306, socket.AF_INET6),
+    lambda: socket.gethostbyname('mysql'),
+])
+def test_container_other_socket_or_dns_is_not_authorized(container_guard, action):
+    c = container_guard
+    c.backend.action = action
+    with pytest.raises(RuntimeError, match='mysql_ci_connection_failed'):
+        Engine.connect(c.engine)
+    assert c.backend.tcp == [] and c.backend.dns == []
+    assert_no_container_lease(c.boundary)
+
+
+def test_container_raw_driver_and_dns_have_no_ambient_authority(container_guard):
+    c = container_guard
+    for action in (
+        lambda: socket.getaddrinfo('mysql', 3306),
+        lambda: pymysql.connections.Connection.connect(c.connection),
+        lambda: socket.create_connection(('mysql', 3306)),
+    ):
+        with pytest.raises(AssertionError):
+            action()
+    assert c.backend.drivers == c.backend.dns == c.backend.tcp == []
+
+
+@pytest.mark.parametrize('mutation', ['pool', 'engine_url', 'profile'])
+def test_container_binding_cannot_change(container_guard, monkeypatch, mutation):
+    c = container_guard
+    Engine.connect(c.engine)
+    if mutation == 'pool':
+        c.engine.pool = object()
+    elif mutation == 'engine_url':
+        c.engine.url = c.engine.url.set(host='127.0.0.1')
+    else:
+        monkeypatch.setenv('TEST_DATABASE_PROFILE', 'github-runner-mysql')
+    with pytest.raises(AssertionError):
+        Engine.connect(c.engine)
+    assert len(c.backend.drivers) == 1 and c.backend.tcp == [PEER]
+    assert_no_container_lease(c.boundary)
+
+
+def test_container_nested_boundaries_restore_on_success_and_exception(container_guard):
+    c = container_guard
+    outer_connect = Engine.connect
+    inner = NetworkBoundary()
+    with pytest.MonkeyPatch.context() as patch:
+        inner.install(patch)
+        assert Engine.connect(c.engine) == 'fake-connected'
+        c.backend.failure = RuntimeError('SYNTHETIC_DRIVER_SECRET')
+        with pytest.raises(RuntimeError, match='^mysql_ci_connection_failed$'):
+            Engine.connect(c.engine)
+        assert_no_container_lease(inner)
+        assert_no_container_lease(c.boundary)
+        with pytest.raises(AssertionError):
+            socket.socket.connect(fake_socket(), PEER)
+    assert Engine.connect is outer_connect
+    c.backend.failure = None
+    assert Engine.connect(c.engine) == 'fake-connected'
+    assert c.backend.tcp == [PEER] * 3
+    assert len(c.backend.dns) == 1
+
+
+def test_container_guard_cannot_borrow_another_guard_lease(container_guard):
+    c = container_guard
+    other = NetworkBoundary()
+
+    def unleased():
+        with pytest.MonkeyPatch.context() as patch:
+            other.install(patch)
+            socket.socket.connect(fake_socket(), PEER)
+
+    c.backend.action = unleased
+    with pytest.raises(RuntimeError, match='mysql_ci_connection_failed'):
+        Engine.connect(c.engine)
+    assert c.backend.tcp == []
+    assert_no_container_lease(other)
+    assert_no_container_lease(c.boundary)
+
+
+def test_container_first_resolution_is_serialized_without_sleep(container_guard, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+    c = container_guard
+    entered, release = Event(), Event()
+    together = Barrier(2)
+    c.backend.action = lambda: together.wait(timeout=5)
+    original = c.resolver
+
+    def paused(*args):
+        entered.set()
+        assert release.wait(5)
+        return original(*args)
+
+    # The resolver is captured on install. Add a fresh outer wrapper with this
+    # fake resolver while preserving the same fake driver/Engine/socket path.
+    peer = c.boundary._binding(c.engine, c.engine.url)[2]
+    original_resolve = peer.resolve
+    monkeypatch.setattr(peer, 'resolve', lambda resolver: original_resolve(paused))
+
+    def run():
+        try:
+            return Engine.connect(c.engine)
+        finally:
+            assert_no_container_lease(c.boundary)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run) for _ in range(2)]
+        try:
+            assert entered.wait(5)
+        finally:
+            release.set()
+        assert [f.result(timeout=5) for f in futures] == ['fake-connected'] * 2
+    assert len(c.backend.dns) == 1 and c.backend.tcp == [PEER] * 2
+
+
+def test_runner_getaddrinfo_remains_numeric_without_resolver(guarded, monkeypatch):
+    boundary, originals = guarded
+    # A literal runner endpoint is synthesized by the boundary itself.
+    assert socket.getaddrinfo('127.0.0.1', 3306, 0, socket.SOCK_STREAM) == [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('127.0.0.1', 3306))]
+    assert boundary.attempts == []
+
+
+@pytest.mark.parametrize('profile', [None, [], {}, 1, True])
+def test_container_profile_non_string_rejected_before_resolver(monkeypatch, profile):
+    resolver = Mock(side_effect=AssertionError('must not resolve'))
+    monkeypatch.setattr(socket, 'getaddrinfo', resolver)
+    with pytest.raises(RuntimeError, match='mysql_ci_requires_runner_profile'):
+        mysql_ci_url(dict(CONTAINER, TEST_DATABASE_PROFILE=profile))
+    resolver.assert_not_called()
+
+
+def test_container_sqlite_engine_cannot_issue_mysql_lease(container_guard):
+    c = container_guard
+    c.engine.url = make_url('sqlite:///:memory:')
+    with pytest.raises(AssertionError):
+        Engine.connect(c.engine)
+    assert c.backend.drivers == c.backend.dns == c.backend.tcp == []
+    assert_no_container_lease(c.boundary)
+
+
+@pytest.mark.parametrize('changed_layer', ['inner', 'outer'])
+def test_container_either_nested_binding_change_is_rejected(container_guard, changed_layer):
+    c = container_guard
+    inner = NetworkBoundary()
+    with pytest.MonkeyPatch.context() as patch:
+        inner.install(patch)
+        assert Engine.connect(c.engine) == 'fake-connected'
+        assert inner._bindings[c.engine][2].address == c.boundary._bindings[c.engine][2].address == PEER
+        layer = inner if changed_layer == 'inner' else c.boundary
+        original = layer._bindings[c.engine]
+        layer._bindings[c.engine] = (original[0], object(), original[2])
+        try:
+            with pytest.raises(AssertionError):
+                Engine.connect(c.engine)
+        finally:
+            layer._bindings[c.engine] = original
+        assert_no_container_lease(inner)
+        assert_no_container_lease(c.boundary)
+        assert len(c.backend.drivers) == 1
+    assert Engine.connect(c.engine) == 'fake-connected'
+
+
+def test_container_all_nested_function_patches_restore_after_error(container_guard):
+    originals = (Engine.connect, socket.getaddrinfo,
+                 socket.socket.connect, pymysql.connections.Connection.connect)
+    outer, inner = NetworkBoundary(), NetworkBoundary()
+    with pytest.raises(RuntimeError, match='synthetic_exit'):
+        with pytest.MonkeyPatch.context() as first:
+            outer.install(first)
+            with pytest.MonkeyPatch.context() as second:
+                inner.install(second)
+                assert Engine.connect(container_guard.engine) == 'fake-connected'
+                raise RuntimeError('synthetic_exit')
+    assert (Engine.connect, socket.getaddrinfo,
+            socket.socket.connect, pymysql.connections.Connection.connect) == originals
+    assert_no_container_lease(inner)
+    assert_no_container_lease(outer)
+
+
+@pytest.mark.parametrize('change', [
+    {'host': '127.0.0.1'}, {'password': b'SYNTHETIC_WRONG_PASSWORD'},
+    {'user': 'root'}, {'db': 'production'},
+    {'unix_socket': '/fake'}, {'bind_address': '127.0.0.1'},
+])
+def test_container_driver_target_mismatch_cannot_resolve(container_guard, change):
+    c = container_guard
+    for key, value in change.items():
+        setattr(c.connection, key, value)
+    with pytest.raises(AssertionError, match='external_io_forbidden'):
+        Engine.connect(c.engine)
+    assert c.backend.drivers == c.backend.dns == c.backend.tcp == []
+    assert_no_container_lease(c.boundary)
+
+
+def test_container_authentication_failure_has_no_fallback_or_credentials(container_guard):
+    c = container_guard
+    c.backend.failure = pymysql.err.OperationalError(
+        1045, 'SYNTHETIC_AUTH_SECRET fake-ci-password')
+    with pytest.raises(RuntimeError, match='^mysql_ci_connection_failed$') as exc:
+        Engine.connect(c.engine)
+    assert 'SYNTHETIC_AUTH_SECRET' not in str(exc.value)
+    assert 'fake-ci-password' not in str(exc.value)
+    assert len(c.backend.engines) == len(c.backend.drivers) == len(c.backend.dns) == 1
+    assert c.backend.tcp == [PEER]
+    assert_no_container_lease(c.boundary)

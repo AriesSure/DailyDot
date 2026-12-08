@@ -51,7 +51,7 @@ def configuration(environ):
     if not isinstance(key, str) or not key.strip():
         raise TransportError('agent_model_unavailable')
     if ('\r' in key or '\n' in key or environ.get('LLM_BASE_URL', BASE) not in (BASE, BASE + '/')
-            or environ.get('LLM_MODEL', MODEL) != MODEL):
+            or environ.get('AGENT_LLM_MODEL', MODEL) != MODEL):
         raise TransportError('agent_transport_config_invalid')
     return key
 

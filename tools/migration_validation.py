@@ -27,7 +27,10 @@ ROOT = Path(__file__).resolve().parents[1]
 REVISION = "df8b049a3e7e"
 ALIGNED_REVISION = "9a097b8e080b"
 CHAT_REVISION = "716951abf77d"
-HEAD_REVISION = "4f8879db2fc9"
+GATE_REVISION = "4f8879db2fc9"
+HEAD_REVISION = "b731e2c490af"
+REPORT_FILE = "b731e2c490af_add_report_tasks.py"
+REPORT_HASH = "cd88e7cbc01f504b4c7457228a62b62d2b07db634f884719476da4de528544cd"
 GATE_FILE = "4f8879db2fc9_add_agent_admission_gate.py"
 GATE_HASH = "a66551e75f155900870df2f7628dc29df3ca1a2a7a5701a9624bb58a17df1ebd"
 CHAT_FILE = '716951abf77d_add_agent_conversations.py'
@@ -631,7 +634,7 @@ def validate_initial_schema_signature(connection, objects):
     _validate_schema_signature(connection, objects, head=False)
 
 
-def _validate_schema_signature(connection, objects, *, head, chat=False, gate=False):
+def _validate_schema_signature(connection, objects, *, head, chat=False, gate=False, report=False):
     schema = _CHAT_COLUMNS if chat else (_HEAD_COLUMNS if head else _COLUMNS)
     if gate:
         schema = {**schema, 'agent_admission_gate': [('gate_key', 'VARCHAR(16)', 1), ('lock_version', 'BIGINT', 1)]}
@@ -639,6 +642,12 @@ def _validate_schema_signature(connection, objects, *, head, chat=False, gate=Fa
     if gate:
         expected_indexes = {**expected_indexes, 'agent_admission_gate': {}}
     expected_foreign = _CHAT_FOREIGN if chat else (_HEAD_FOREIGN if head else _FOREIGN)
+    if report:
+        import runpy
+        report_schema = runpy.run_path(str(ROOT / 'migrations' / 'versions' / REPORT_FILE))
+        schema = {**schema, 'report_tasks': report_schema['COLUMNS']}
+        expected_indexes = {**expected_indexes, 'report_tasks': report_schema['INDEXES']}
+        expected_foreign = {**expected_foreign, 'report_tasks': ('user_id', 'users', 'id')}
     tables = {name: sql for kind, name, table, sql in objects if kind == "table"}
     _require(set(tables) == set(schema), "initial_tables_mismatch")
     expected_object_names = set(schema)
@@ -669,7 +678,10 @@ def _validate_schema_signature(connection, objects, *, head, chat=False, gate=Fa
         constraints = definitions[len(expected) + 1:]
         accepted = {_canonical(f"CREATE TABLE {table} (" + ",".join(prefix + list(order)) + ")")
                     for order in permutations(constraints)}
-        if gate and table == 'agent_admission_gate':
+        if report and table == 'report_tasks':
+            _require(report_schema['canonical'](tables[table]) == report_schema['canonical'](report_schema['DDL']['sqlite']),
+                     'report_ddl_mismatch')
+        elif gate and table == 'agent_admission_gate':
             import runpy
             frozen = runpy.run_path(str(ROOT / 'migrations' / 'versions' / GATE_FILE))
             _require(_canonical(tables[table]) == _canonical(frozen['GATE_DDL']['sqlite']),
@@ -689,7 +701,7 @@ def _validate_schema_signature(connection, objects, *, head, chat=False, gate=Fa
             _require(_canonical(tables[table]) in accepted, "initial_table_ddl_mismatch")
         foreign = connection.execute('PRAGMA foreign_key_list("' + table + '")').fetchall()
         target_fk = expected_foreign.get(table)
-        action = 'NO ACTION'
+        action = 'RESTRICT' if report and table == 'report_tasks' else 'NO ACTION'
         if chat and table in _CHAT_UNIQUES:
             action = 'RESTRICT' if table == 'conversations' else 'CASCADE'
         expected_fk = [] if target_fk is None else [
@@ -722,6 +734,8 @@ def _validate_schema_signature(connection, objects, *, head, chat=False, gate=Fa
             expected_auto = _CHAT_UNIQUES[table]
         if table == 'agent_admission_gate':
             expected_auto = [('pk', (1, ('gate_key',)))]
+        if report and table == 'report_tasks':
+            expected_auto = [('pk', (1, ('id',))), ('u', (1, ('user_id', 'request_id')))]
         _require(sorted(auto) == sorted(expected_auto), "initial_unique_mismatch")
     _require(all(kind in {"table", "index"} and name in expected_object_names
                  for kind, name, table, sql in objects), "unknown_schema_object")
@@ -731,10 +745,14 @@ def validate_initial_data_integrity(connection):
     _validate_data_integrity(connection, head=False)
 
 
-def _validate_data_integrity(connection, *, head, chat=False, gate=False):
+def _validate_data_integrity(connection, *, head, chat=False, gate=False, report=False):
     schema = _CHAT_COLUMNS if chat else (_HEAD_COLUMNS if head else _COLUMNS)
     if gate:
         schema = {**schema, 'agent_admission_gate': [('gate_key', 'VARCHAR(16)', 1), ('lock_version', 'BIGINT', 1)]}
+    if report:
+        import runpy
+        frozen = runpy.run_path(str(ROOT / 'migrations' / 'versions' / REPORT_FILE))
+        schema = {**schema, 'report_tasks': frozen['COLUMNS']}
     _require(connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "sqlite_integrity_failed")
     _require(not connection.execute("PRAGMA foreign_key_check").fetchall(), "foreign_key_orphans")
     for table, columns in schema.items():
@@ -772,6 +790,15 @@ def _validate_data_integrity(connection, *, head, chat=False, gate=False):
                             datetime.fromisoformat(value)
                         except ValueError:
                             raise MigrationValidationError("invalid_initial_datetime") from None
+    if report:
+        for column, size in (('id', 32), ('request_id', 32), ('request_digest', 64), ('execution_token', 32)):
+            _require(connection.execute(
+                f"SELECT 1 FROM report_tasks WHERE {column} IS NOT NULL AND "
+                f"(length({column}) != {size} OR {column} GLOB '*[^0-9a-f]*') LIMIT 1"
+            ).fetchone() is None, 'invalid_report_identifier')
+        import json
+        for snapshot, in connection.execute('SELECT stats_snapshot FROM report_tasks'):
+            _require(type(json.loads(snapshot)) is dict, 'invalid_report_snapshot')
     if gate:
         rows = connection.execute('SELECT gate_key,lock_version FROM agent_admission_gate').fetchall()
         _require(len(rows) == 1 and rows[0][0] == 'global' and type(rows[0][1]) is int and rows[0][1] >= 0,
@@ -803,7 +830,8 @@ def _validate_revision_chain():
         "df8b049a3e7e_initial.py": (REVISION, None, INITIAL_HASH),
         FORWARD_FILE: (ALIGNED_REVISION, REVISION, FORWARD_HASH),
         CHAT_FILE: (CHAT_REVISION, ALIGNED_REVISION, CHAT_HASH),
-        GATE_FILE: (HEAD_REVISION, CHAT_REVISION, GATE_HASH),
+        GATE_FILE: (GATE_REVISION, CHAT_REVISION, GATE_HASH),
+        REPORT_FILE: (HEAD_REVISION, GATE_REVISION, REPORT_HASH),
     }
     files = sorted(versions.glob("*.py"))
     _require({p.name for p in files} == set(expected), "revision_chain_not_approved")
@@ -831,20 +859,21 @@ def admit_migration_target(target):
             _require(any(kind == "table" and name == "alembic_version"
                          for kind, name, table, sql in objects), "version_table_missing")
             versions = connection.execute("SELECT version_num FROM alembic_version").fetchall()
-            _require(versions in ([(REVISION,)], [(ALIGNED_REVISION,)], [(CHAT_REVISION,)], [(HEAD_REVISION,)]),
+            _require(versions in ([(REVISION,)], [(ALIGNED_REVISION,)], [(CHAT_REVISION,)], [(GATE_REVISION,)], [(HEAD_REVISION,)]),
                      "initial_version_mismatch")
             head = versions != [(REVISION,)]
-            chat = versions in ([(CHAT_REVISION,)], [(HEAD_REVISION,)])
-            gate = versions == [(HEAD_REVISION,)]
-            _validate_schema_signature(connection, objects, head=head, chat=chat, gate=gate)
-            _validate_data_integrity(connection, head=head, chat=chat, gate=gate)
-            state = "HEAD" if gate else ("CHAT" if chat else ("ALIGNED" if head else "INITIAL"))
+            chat = versions in ([(CHAT_REVISION,)], [(GATE_REVISION,)], [(HEAD_REVISION,)])
+            gate = versions in ([(GATE_REVISION,)], [(HEAD_REVISION,)])
+            report = versions == [(HEAD_REVISION,)]
+            _validate_schema_signature(connection, objects, head=head, chat=chat, gate=gate, report=report)
+            _validate_data_integrity(connection, head=head, chat=chat, gate=gate, report=report)
+            state = "HEAD" if report else ("GATE" if gate else ("CHAT" if chat else ("ALIGNED" if head else "INITIAL")))
     owner["admitted"] = True
     return state
 
 
 def create_minimal_migration_app(target):
-    _require(admit_migration_target(target) in {"EMPTY", "INITIAL", "ALIGNED", "CHAT", "HEAD"}, "admission_required")
+    _require(admit_migration_target(target) in {"EMPTY", "INITIAL", "ALIGNED", "CHAT", "GATE", "HEAD"}, "admission_required")
     owner = _OWNED[target]
     _require(owner["app"] is None and owner["boundary"] is not None, "minimal_app_already_created")
     from flask import Flask
@@ -864,7 +893,7 @@ def create_minimal_migration_app(target):
     owner["app"] = application
     migrate.init_app(application, db)
     expected_metadata = {'users', 'habits', 'todos', 'records', 'cards',
-                         'conversations', 'chat_turns', 'chat_messages', 'agent_admission_gate'}
+                         'conversations', 'chat_turns', 'chat_messages', 'agent_admission_gate', 'report_tasks'}
     _require(set(db.metadata.tables) == expected_metadata, "model_metadata_incomplete")
     return application
 

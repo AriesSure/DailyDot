@@ -1,6 +1,73 @@
 {% extends "base.html" %}
 
 {% block content %}
+{% if async_mode|default(false) %}
+<div class="max-w-4xl mx-auto py-8 px-4">
+    <h1>上一完整自然周统计报告</h1>
+    <p>由后台生成，不调用大模型。统计期间为上海时区周一至周日。</p>
+    <button id="weekly-generate" type="button">生成上一周报告</button>
+    <p id="weekly-status" role="status" aria-live="polite"></p>
+    <div id="weekly-result" class="prose"></div>
+</div>
+<script>
+(() => {
+    const button = document.getElementById('weekly-generate');
+    const status = document.getElementById('weekly-status');
+    const result = document.getElementById('weekly-result');
+    const csrf = {{ csrf_token()|tojson }};
+    const submitUrl = {{ url_for('ai.submit_report_task')|tojson }};
+    const storageKey = 'dailydot-weekly-' + {{ current_user.id|tojson }};
+    let active = JSON.parse(sessionStorage.getItem(storageKey) || 'null');
+    let polls = 0;
+    function save() { sessionStorage.setItem(storageKey, JSON.stringify(active)); }
+    function fail(message) { status.textContent = message; button.disabled = false; }
+    async function poll() {
+        if (!active || !active.task_id) return;
+        try {
+            const response = await fetch(submitUrl + '/' + active.task_id,
+                                         {credentials: 'same-origin'});
+            const data = await response.json();
+            if (!response.ok || !data.success) throw new Error('query_failed');
+            const task = data.task;
+            if (task.status === 'succeeded') {
+                // Only the existing server-side restricted Markdown renderer
+                // produces report_html. Never render the raw Markdown as HTML.
+                result.innerHTML = task.report_html;
+                status.textContent = '报告已生成：' + task.period_start + ' 至 ' + task.period_end;
+                active.completed = true; save(); button.disabled = false; return;
+            }
+            if (task.status === 'failed' || task.status === 'interrupted') {
+                active = null; save(); fail('生成失败，请重新提交。'); return;
+            }
+            status.textContent = task.status === 'running' ? '正在生成报告…' : '任务已提交，等待执行…';
+            if (++polls >= 120) { fail('仍在处理中，请点击继续查询。'); return; }
+            setTimeout(poll, 1500);
+        } catch (_) { fail('暂时无法查询，点击可继续查询。'); }
+    }
+    button.addEventListener('click', async () => {
+        button.disabled = true; polls = 0;
+        if (active && active.task_id && !active.completed) { poll(); return; }
+        if (active && active.completed) active = null;
+        if (!active) {
+            active = {request_id: crypto.randomUUID().replaceAll('-', '')}; save();
+        }
+        status.textContent = '正在提交…';
+        try {
+            const response = await fetch(submitUrl, {
+                method: 'POST', credentials: 'same-origin',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrf},
+                body: JSON.stringify({request_id: active.request_id})
+            });
+            const data = await response.json();
+            if (!response.ok || !data.success) throw new Error('submit_failed');
+            active.task_id = data.task.task_id; save(); poll();
+        } catch (_) { fail('提交暂未确认，点击重试会复用同一请求标识。'); }
+    });
+    if (active && active.task_id) { button.disabled = true; poll(); }
+})();
+</script>
+{% else %}
+<a href="{{ url_for('ai.weekly_report_page') }}">异步生成上一完整周统计报告</a>
 <div class="max-w-4xl mx-auto py-8 px-4">
     <!-- Header -->
     <div class="text-center mb-8">
@@ -75,4 +142,5 @@
         </a>
     </div>
 </div>
+{% endif %}
 {% endblock %}

@@ -125,3 +125,16 @@ def test_chat_with_tools_arguments_is_list(llm, monkeypatch):
     )
     assert result["name"] == "create_habit"
     assert result["arguments"] == ["item1", "item2"]
+
+
+@pytest.mark.parametrize('agent_model', [None, 'deepseek-flash', 'deepseek-chat'])
+@pytest.mark.parametrize('legacy_model', ['deepseek-chat', 'legacy-test-model'])
+def test_legacy_model_ignores_agent_configuration(monkeypatch, agent_model, legacy_model):
+    monkeypatch.setenv('LLM_MODEL', legacy_model)
+    if agent_model is None:
+        monkeypatch.delenv('AGENT_LLM_MODEL', raising=False)
+    else:
+        monkeypatch.setenv('AGENT_LLM_MODEL', agent_model)
+    client = LLMClient()
+    assert client.model == legacy_model
+    assert client._client is None  # Inspect configuration without creating any network client.

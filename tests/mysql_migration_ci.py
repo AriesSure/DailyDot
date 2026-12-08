@@ -32,9 +32,9 @@ from sqlalchemy.dialects import mysql
 ROOT = Path(__file__).resolve().parents[1]
 INITIAL = 'df8b049a3e7e'
 ALIGNED = '9a097b8e080b'
-HEAD = '4f8879db2fc9'
+HEAD = 'b731e2c490af'
 TABLES = frozenset({'users', 'habits', 'todos', 'records', 'cards', 'alembic_version',
-                    'conversations', 'chat_turns', 'chat_messages', 'agent_admission_gate'})
+                    'conversations', 'chat_turns', 'chat_messages', 'agent_admission_gate', 'report_tasks'})
 STATES = ('UNAUTHORIZED', 'TARGET_VALIDATED', 'EMPTY_OWNED', 'INITIAL_VERIFIED',
           'HEAD_VERIFIED', 'DATA_AND_DOWNGRADE_VERIFIED', 'CLEANUP_AUTHORIZED',
           'EMPTY_VERIFIED', 'DISPOSED')
@@ -75,6 +75,11 @@ EXCEPTION_TYPES = ('AdmissionDiagnosticError', 'MigrationSafetyError', 'RuntimeE
 ADMISSION_FACTS = ('same_user', 'global_slot', 'duplicate', 'rate', 'rollback',
                    'gate_released', 'independent_connections')
 CHECK_RULES = {
+    'report_tasks': {'ck_report_tasks_period': 'period_end >= period_start',
+ 'ck_report_tasks_source': "source IN ('statistics','llm') AND length(source) = "
+                           'length(trim(source))',
+ 'ck_report_tasks_status': "status IN ('pending','running','completed','failed','interrupted') AND "
+                           'length(status) = length(trim(status))'},
     'agent_admission_gate': {'ck_agent_gate_key': "gate_key = 'global' AND length(gate_key) = 6",
                              'ck_agent_gate_version': 'lock_version >= 0'},
     'conversations': {'ck_conversations_next_turn': 'next_turn_no >= 1'},
@@ -227,6 +232,8 @@ class MigrationBoundary:
         self.physical_connections = 0
         self.creating = False
         self.stack = ExitStack()
+        from tests.network_boundary import _ContainerPeer
+        self.peer = _ContainerPeer(url) if url.host == 'mysql' else None
 
     def deny(self, *args, **kwargs):
         self.attempts += 1
@@ -239,6 +246,8 @@ class MigrationBoundary:
         except RuntimeError:
             raise MigrationSafetyError('migration_environment_changed') from None
         require(current_url == self.url, 'migration_environment_changed')
+        require(self.peer is None or self.peer.url == self.url,
+                'migration_environment_changed')
         require(has_app_context() and current_app._get_current_object() is self.app,
                 'migration_application_changed')
         cfg = self.app.config
@@ -301,6 +310,7 @@ class MigrationBoundary:
         original_connect, original_raw = sa.engine.Engine.connect, sa.engine.Engine.raw_connection
         original_tcp, original_ex = socket.socket.connect, socket.socket.connect_ex
         original_create = socket.create_connection
+        original_dns = socket.getaddrinfo
         original_mysql = pymysql.connections.Connection.connect
 
         def engine_init(engine, pool, dialect, url, logging_name=None, echo=None,
@@ -350,7 +360,8 @@ class MigrationBoundary:
 
         def tcp(sock, address, *, connect_ex=False):
             permit = self._permit()
-            require(not permit['tcp_used'] and address == ('127.0.0.1', 3306)
+            target = self.peer.address if self.peer is not None else ('127.0.0.1', 3306)
+            require(not permit['tcp_used'] and target is not None and address == target
                     and sock.family == socket.AF_INET and sock.type == socket.SOCK_STREAM
                     and sock.proto in (0, socket.IPPROTO_TCP), 'migration_tcp_denied')
             permit['tcp_used'] = True
@@ -358,17 +369,24 @@ class MigrationBoundary:
 
         def create_connection(address, *args, **kwargs):
             self._permit()
-            require(address == ('127.0.0.1', 3306) and len(args) <= 1
+            require(address == (self.url.host, self.url.port) and len(args) <= 1
                     and not kwargs, 'migration_socket_options_denied')
             return original_create(address, *args)
 
         def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
             self._permit()
-            require((host, port) == ('127.0.0.1', 3306) and family in (0, socket.AF_INET)
+            require((host, port) == (self.url.host, self.url.port) and family in (0, socket.AF_INET)
                     and type in (0, socket.SOCK_STREAM) and proto in (0, socket.IPPROTO_TCP)
                     and flags == 0, 'migration_dns_denied')
-            # Numeric target only: do not call any resolver, including libc DNS.
-            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (host, port))]
+            address = (host, port)
+            if self.peer is not None:
+                try:
+                    address = self.peer.resolve(original_dns)
+                except RuntimeError:
+                    raise MigrationSafetyError('migration_dns_denied') from None
+            # Runner remains numeric-only and never invokes the resolver.
+            return [(socket.AF_INET, socket.SOCK_STREAM,
+                     socket.IPPROTO_TCP, '', address)]
 
         try:
             for name, replacement in (('connect', lambda sock, addr: tcp(sock, addr)),
@@ -494,21 +512,21 @@ def verify_head(schema, metadata, collation):
             expected_kind = str(expected.type.compile(dialect=mysql.dialect()))
             allowed = {'TINYINT(1)', 'BOOLEAN', 'BOOL'} if isinstance(expected.type, sa.Boolean) else {expected_kind}
             if (name, expected.name) in {('chat_turns', 'status'), ('chat_messages', 'role'),
-                                         ('agent_admission_gate', 'gate_key')}:
+                                         ('agent_admission_gate', 'gate_key'), ('report_tasks', 'status'), ('report_tasks', 'source')}:
                 allowed.add('VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin')
             if expected_kind == 'BIGINT':
                 allowed.add('BIGINT(20)')
             if expected_kind == 'INTEGER':
                 allowed.add('INTEGER(11)')
             require(kind in allowed and nullable == expected.nullable and default is None
-                    and not generated and autoincrement == (expected.name == 'id' and name != 'conversations'),
+                    and not generated and autoincrement == (expected.name == 'id' and name not in ('conversations', 'report_tasks')),
                     'migration_head_column_mismatch')
         require(actual['checks'] == tuple(sorted((key, normalize_check(value))
                 for key, value in CHECK_RULES.get(name, {}).items())), 'migration_unknown_check')
         require(actual['checks'] == verify_checks(name, [
             {'name': c.name, 'sqltext': str(c.sqltext)} for c in table.constraints
             if isinstance(c, sa.CheckConstraint)]), 'migration_unknown_check')
-        if name == 'conversations':
+        if name in ('conversations', 'report_tasks'):
             require(isinstance(table.c.id.type, sa.String) and table.c.id.type.length == 32,
                     'migration_head_column_mismatch')
         if name == 'agent_admission_gate':
@@ -558,7 +576,7 @@ def cleanup_order(schema):
     order = []
     # Stable candidates only; dependency edges determine which can be removed.
     priority = ('records', 'todos', 'cards', 'habits', 'chat_messages', 'chat_turns',
-                'conversations', 'users', 'agent_admission_gate', 'alembic_version')
+                'conversations', 'report_tasks', 'users', 'agent_admission_gate', 'alembic_version')
     while graph:
         leaves = [name for name in priority if name in graph
                   and not any(name in parents for child, parents in graph.items() if child != name)]

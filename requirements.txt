@@ -21,8 +21,11 @@ pymysql[rsa]>=1.1.0
 gunicorn>=21.2.0
 
 # ── Celery (optional, for scheduled AI reports) ────────────
-# celery>=5.3.0
-# redis>=5.0.0
+celery[redis]==5.5.3
+redis==5.2.1
 # Read-only Agent graph
 langgraph==1.2.20
 langsmith==0.14.17
+
+# Formal Agent HTTP transport (separate from legacy HTTPX).
+httpx2==2.16.0

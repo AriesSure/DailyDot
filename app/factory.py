@@ -10,7 +10,7 @@ from app.extensions import db, init_extensions
 import sqlalchemy as sa
 
 
-def create_app(config_name: str | None = None) -> Flask:
+def create_app(config_name: str | None = None, *, enable_celery=None) -> Flask:
     """Create and configure the Flask application.
 
     Parameters
@@ -37,6 +37,8 @@ def create_app(config_name: str | None = None) -> Flask:
     app.jinja_env.undefined = StrictUndefined
     app.config.from_object(config)
     app.config['SECRET_KEY'] = secret_key
+    from app.config import celery_configuration
+    app.config.update(celery_configuration(enable_celery))
 
     if app.testing:
         from app.testing_database import configure_testing_database
@@ -44,6 +46,9 @@ def create_app(config_name: str | None = None) -> Flask:
 
     # ── Extensions ──────────────────────────────────────────────
     init_extensions(app)
+    if app.config['CELERY_ENABLED']:
+        from app.celery_extension import init_celery
+        init_celery(app)
 
     # ── Logging ─────────────────────────────────────────────────
     from app.logging_config import setup_logging

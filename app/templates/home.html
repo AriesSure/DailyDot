@@ -488,9 +488,11 @@ document.addEventListener('DOMContentLoaded', function() {
 
     // New Card Button functionality
     const newCardBtn = document.getElementById('newCardBtn');
-    newCardBtn.addEventListener('click', function() {
-        window.location.href = "{{ url_for('cards.new_card') }}";
-    });
+    if (newCardBtn) {
+        newCardBtn.addEventListener('click', function() {
+            window.location.href = "{{ url_for('cards.new_card') }}";
+        });
+    }
 
     // New Habit Modal functionality
     const newHabitBtn = document.getElementById('newHabitBtn');
@@ -500,13 +502,15 @@ document.addEventListener('DOMContentLoaded', function() {
     const newHabitForm = document.getElementById('newHabitForm');
 
     // Show modal
-    newHabitBtn.addEventListener('click', function() {
-        newHabitModal.classList.remove('hidden');
-        setTimeout(() => {
-            modalContent.classList.remove('scale-95', 'opacity-0');
-            modalContent.classList.add('scale-100', 'opacity-100');
-        }, 10);
-    });
+    if (newHabitBtn) {
+        newHabitBtn.addEventListener('click', function() {
+            newHabitModal.classList.remove('hidden');
+            setTimeout(() => {
+                modalContent.classList.remove('scale-95', 'opacity-0');
+                modalContent.classList.add('scale-100', 'opacity-100');
+            }, 10);
+        });
+    }
 
     // Hide modal
     function hideNewHabitModal() {
@@ -594,13 +598,15 @@ document.addEventListener('DOMContentLoaded', function() {
     document.getElementById('todoDate').value = today;
 
     // Show modal
-    newTodoBtn.addEventListener('click', function() {
-        newTodoModal.classList.remove('hidden');
-        setTimeout(() => {
-            newTodoModalContent.classList.remove('scale-95', 'opacity-0');
-            newTodoModalContent.classList.add('scale-100', 'opacity-100');
-        }, 10);
-    });
+    if (newTodoBtn) {
+        newTodoBtn.addEventListener('click', function() {
+            newTodoModal.classList.remove('hidden');
+            setTimeout(() => {
+                newTodoModalContent.classList.remove('scale-95', 'opacity-0');
+                newTodoModalContent.classList.add('scale-100', 'opacity-100');
+            }, 10);
+        });
+    }
 
     // Hide modal
     function hideNewTodoModal() {

@@ -3,22 +3,20 @@ version: "3.8"
 volumes:
   mysql_data:
   redis_data:
+  card_images:
 
 services:
   # ── Database ──────────────────────────────────────────────
   db:
-    image: mysql:8.0
+    image: mysql:8.0.46@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpassword}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
       MYSQL_DATABASE: dailydot
       MYSQL_USER: dailydot
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-dailydot_pass}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
     volumes:
       - mysql_data:/var/lib/mysql
-      - ./migrations/init.sql:/docker-entrypoint-initdb.d/init.sql
-    ports:
-      - "3306:3306"
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
       interval: 10s
@@ -27,12 +25,11 @@ services:
 
   # ── Cache / Message broker ────────────────────────────────
   redis:
-    image: redis:7-alpine
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
     restart: unless-stopped
     volumes:
       - redis_data:/data
-    ports:
-      - "6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -41,17 +38,20 @@ services:
 
   # ── Flask application ─────────────────────────────────────
   web:
+    image: dailydot-local:cpu-py311
     build: .
     restart: unless-stopped
     environment:
       FLASK_ENV: production
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required}
-      DATABASE_URL: mysql+pymysql://dailydot:${MYSQL_PASSWORD:-dailydot_pass}@db:3306/dailydot
+      DATABASE_URL: mysql+pymysql://dailydot:${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}@db:3306/dailydot
       REDIS_URL: redis://redis:6379/0
+      CELERY_ENABLED: "true"
       PEXELS_API_KEY: ${PEXELS_API_KEY:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
       LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      AGENT_LLM_MODEL: ${AGENT_LLM_MODEL:-deepseek-flash}
     ports:
       - "5000:5000"
     depends_on:
@@ -64,21 +64,21 @@ services:
 
   # ── Celery worker (optional, for scheduled reports) ───────
   celery-worker:
+    image: dailydot-local:cpu-py311
     build: .
     restart: unless-stopped
-    command: celery -A celery_app worker --loglevel=info --concurrency=2
+    command: celery -A celery_app:celery worker --loglevel=info --pool=prefork --concurrency=1
+    init: true
+    healthcheck:
+      disable: true
     environment:
       FLASK_ENV: production
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required}
-      DATABASE_URL: mysql+pymysql://dailydot:${MYSQL_PASSWORD:-dailydot_pass}@db:3306/dailydot
+      DATABASE_URL: mysql+pymysql://dailydot:${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}@db:3306/dailydot
       REDIS_URL: redis://redis:6379/0
-      LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
+      CELERY_ENABLED: "true"
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
-
-volumes:
-  card_images:

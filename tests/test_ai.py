@@ -146,3 +146,110 @@ class TestAIReport:
         }, headers=auth_headers)
         r = client.get('/ai/report?type=weekly&tone=coach')
         assert r.status_code == 200
+
+
+# Reuse the actual login/CSRF browser fixtures; no production security bypass.
+from tests import test_http_method_csrf_security as csrf_fixtures  # noqa: E402
+
+browser = csrf_fixtures.browser
+csrf_header = csrf_fixtures.csrf_header
+sign_in = csrf_fixtures.sign_in
+
+
+@pytest.fixture
+def rag_dependency_guards(monkeypatch):
+    from unittest.mock import Mock
+    store = Mock(side_effect=AssertionError("unexpected model initialization"))
+    llm = Mock(side_effect=AssertionError("unexpected LLM client initialization"))
+    monkeypatch.setattr("app.blueprints.ai.routes.HabitVectorStore", store)
+    monkeypatch.setattr("app.blueprints.ai.routes.get_llm", llm)
+    return store, llm
+
+
+class TestRecommendRealRequestBoundary:
+    @pytest.mark.parametrize("payload", [
+        {}, {"goal": None}, {"goal": ""}, {"goal": " "}, {"goal": "\t\n"},
+        {"goal": "\u3000\xa0"}, {"goal": 1}, {"goal": 1.5},
+        {"goal": True}, {"goal": False}, {"goal": []}, {"goal": {}},
+        [], ["goal"], "goal", 1, True, None,
+    ])
+    def test_bad_parameters_skip_dependencies(self, sign_in, rag_dependency_guards, payload):
+        import json
+        _, send, _, token = sign_in("rag-parameters")
+        response = send("POST", "/ai/recommend", data=json.dumps(payload),
+                        content_type="application/json", headers=csrf_header(token))
+        assert response.status_code == 200
+        assert response.json["success"] is False
+        assert set(response.json) == {"success", "message"}
+        for guard in rag_dependency_guards:
+            guard.assert_not_called()
+
+    @pytest.mark.parametrize(("body", "content_type"), [
+        ('{"goal":', "application/json"), ("goal=run", "text/plain"),
+    ])
+    def test_existing_silent_parse_contract(self, sign_in, rag_dependency_guards, body, content_type):
+        _, send, _, token = sign_in("rag-parsing")
+        response = send("POST", "/ai/recommend", data=body, content_type=content_type,
+                        headers=csrf_header(token))
+        assert response.status_code == 200
+        assert response.json == {"success": False, "message": "Please describe your goal."}
+        for guard in rag_dependency_guards:
+            guard.assert_not_called()
+
+    @pytest.mark.parametrize("token_kind", ["missing", "wrong"])
+    def test_real_csrf_rejects_before_dependencies(self, sign_in, rag_dependency_guards, token_kind):
+        _, send, _, _ = sign_in("rag-csrf")
+        headers = {} if token_kind == "missing" else csrf_header("incorrect")
+        response = send("POST", "/ai/recommend", json={"goal": "跑步"}, headers=headers)
+        assert response.status_code == 400
+        for guard in rag_dependency_guards:
+            guard.assert_not_called()
+
+    def test_anonymous_with_valid_csrf_redirects_to_login(self, browser, rag_dependency_guards):
+        from tests.test_http_method_csrf_security import csrf_token
+        _, send = browser()
+        token = csrf_token(send("GET", "/auth/login"))
+        response = send("POST", "/ai/recommend", json={"goal": "跑步"}, headers=csrf_header(token))
+        assert response.status_code == 302
+        assert "/auth/login" in response.headers["Location"]
+        for guard in rag_dependency_guards:
+            guard.assert_not_called()
+
+    @pytest.mark.parametrize("matched", [True, False])
+    def test_valid_csrf_recommendation_contract(self, sign_in, monkeypatch, matched):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        _, send, _, token = sign_in("rag-valid")
+        candidates = [{"name": "跑步", "frequency": "3 times a week", "time_period": "Morning",
+                       "icon": "fas fa-running", "score": 0.8}] if matched else []
+        search, chat = Mock(return_value=candidates), Mock()
+        monkeypatch.setattr("app.blueprints.ai.routes.HabitVectorStore",
+                            lambda: SimpleNamespace(search=search))
+        monkeypatch.setattr("app.blueprints.ai.routes.get_llm",
+                            lambda: SimpleNamespace(available=False, chat=chat))
+        response = send("POST", "/ai/recommend", json={"goal": "  跑步  "}, headers=csrf_header(token))
+        assert response.status_code == 200
+        assert response.json["success"] is True
+        assert response.json["source"] == "vector"
+        assert len(response.json["suggestions"]) == int(matched)
+        search.assert_called_once_with("跑步", k=5)
+        chat.assert_not_called()
+
+    @pytest.mark.parametrize("phase", ["initialization", "encode"])
+    def test_model_errors_remain_errors(self, sign_in, monkeypatch, phase):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        _, send, _, token = sign_in("rag-failure")
+        failure = RuntimeError("synthetic model failure")
+        constructor = Mock(side_effect=failure) if phase == "initialization" else Mock(
+            return_value=SimpleNamespace(search=Mock(side_effect=failure)))
+        client = Mock(return_value=SimpleNamespace(available=True, chat=Mock()))
+        monkeypatch.setattr("app.blueprints.ai.routes.HabitVectorStore", constructor)
+        monkeypatch.setattr("app.blueprints.ai.routes.get_llm", client)
+        # Existing testing configuration propagates errors instead of returning a false no-match.
+        with pytest.raises(RuntimeError, match="synthetic model failure"):
+            send("POST", "/ai/recommend", json={"goal": "跑步"}, headers=csrf_header(token))
+        if phase == "initialization":
+            client.assert_not_called()
+        else:
+            client.return_value.chat.assert_not_called()

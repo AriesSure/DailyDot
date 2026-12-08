@@ -245,7 +245,7 @@ def expected_schema(metadata):
         columns = []
         for c in table.c:
             kind = 'TINYINT(1)' if isinstance(c.type, sa.Boolean) else str(c.type.compile(dialect=mysql.dialect()))
-            columns.append((c.name, kind, c.nullable, None, c.name == 'id' and table.name != 'conversations', False))
+            columns.append((c.name, kind, c.nullable, None, c.name == 'id' and table.name not in ('conversations', 'report_tasks'), False))
         result[table.name] = {'checks': m.verify_checks(table.name, [
             {'name': c.name, 'sqltext': str(c.sqltext)} for c in table.constraints
             if isinstance(c, sa.CheckConstraint)]),
@@ -2409,3 +2409,220 @@ def test_outcome_shadow_real_check_runtime(monkeypatch, catalog, failure_point, 
     assert not run.cleanup_authorized and not data.drops
     assert begin.call_count == (0 if index == 0 else 1)
     assert finish.call_count == (0, 1, 3)[index]
+
+
+def test_report_task_exact_schema_and_cleanup_dependency():
+    from app.extensions import db
+    schema = expected_schema(db.metadata)
+    m.verify_head(schema, db.metadata, 'utf8mb4_0900_ai_ci')
+    assert not next(c[4] for c in schema['report_tasks']['columns'] if c[0] == 'id')
+    assert m.cleanup_order(schema).index('report_tasks') < m.cleanup_order(schema).index('users')
+
+
+@pytest.mark.parametrize('mutation', ['check', 'auto', 'index', 'foreign', 'unknown'])
+def test_report_task_mysql_schema_mutations_rejected(mutation):
+    from app.extensions import db
+    schema = expected_schema(db.metadata)
+    if mutation == 'check':
+        schema['report_tasks']['checks'] = ()
+    elif mutation == 'auto':
+        schema['report_tasks']['columns'] = tuple(
+            (*c[:4], True, c[5]) if c[0] == 'id' else c for c in schema['report_tasks']['columns'])
+    elif mutation == 'index':
+        schema['report_tasks']['indexes'] = ()
+    elif mutation == 'foreign':
+        schema['report_tasks']['foreign_actions'] = (('fk_report_tasks_user', 'CASCADE'),)
+    else:
+        schema['unexpected'] = schema['report_tasks']
+    with pytest.raises(m.MigrationSafetyError):
+        m.verify_head(schema, db.metadata, 'utf8mb4_0900_ai_ci')
+
+
+CONTAINER_ENV = dict(ENV, TEST_DATABASE_PROFILE='github-container-mysql',
+                     TEST_DATABASE_URL=URL.replace('127.0.0.1', 'mysql'))
+
+
+def container_engine_roundtrip(monkeypatch, mode):
+    """Real Pool/creator/DBAPI wrappers, only fake DNS and socket transport."""
+    for key, value in CONTAINER_ENV.items():
+        monkeypatch.setenv(key, value)
+    peer = ('172.23.0.2', 3306)
+    calls, resolutions = [], []
+    rows = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', peer)]
+    if mode == 'multiple':
+        rows.append((socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                     '', ('172.23.0.3', 3306)))
+    elif mode == 'public':
+        rows = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                 '', ('8.8.8.8', 3306))]
+
+    def resolver(*args):
+        assert m._physical.get() is m._driver.get()
+        assert m._driver.get() is not None
+        resolutions.append(args)
+        if mode == 'dns_failure':
+            raise RuntimeError('SYNTHETIC_SECRET_DNS')
+        return rows
+
+    def tcp(sock, address):
+        calls.append(address)
+
+    def create(address, timeout):
+        host = 'remote.invalid' if mode == 'wrong_dns' else address[0]
+        info = socket.getaddrinfo(host, address[1], 0, socket.SOCK_STREAM)[0]
+        target = ('172.23.0.99', 3306) if mode == 'wrong_peer' else info[4]
+        with socket.socket(info[0], info[1], info[2]) as sock:
+            sock.connect(target)
+        return object()
+
+    failures = []
+
+    def driver(connection, sock=None):
+        assert m._physical.get() is m._driver.get()
+        socket.create_connection((connection.host, connection.port),
+                                 connection.connect_timeout)
+        if mode == 'double_tcp':
+            socket.create_connection((connection.host, connection.port),
+                                     connection.connect_timeout)
+        if failures:
+            raise failures[0]
+
+    class Cursor:
+        def execute(self, *args):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(socket, 'getaddrinfo', resolver)
+    monkeypatch.setattr(socket.socket, 'connect', tcp)
+    monkeypatch.setattr(socket, 'create_connection', create)
+    monkeypatch.setattr(pymysql.connections.Connection, 'connect', driver)
+    monkeypatch.setattr(pymysql.connections.Connection, 'cursor', lambda self: Cursor())
+    for name in ('rollback', 'commit', 'close'):
+        monkeypatch.setattr(pymysql.connections.Connection, name, lambda self: None)
+    boundary = m.MigrationBoundary(m.admit())
+    with boundary:
+        app, database = m.minimal_app(boundary)
+        with app.app_context():
+            monkeypatch.setattr(boundary.engine.dialect, 'initialize', lambda conn: None)
+            try:
+                if mode in ('raw_tcp', 'raw_driver', 'direct_creator'):
+                    with pytest.raises(m.MigrationSafetyError):
+                        if mode == 'raw_tcp':
+                            with socket.socket() as sock:
+                                sock.connect(peer)
+                        elif mode == 'raw_driver':
+                            pymysql.connect(host='mysql', user='dailydot_test',
+                                            password=PASSWORD, database='dailydot_test')
+                        else:
+                            boundary.authorized_creator(object())
+                    assert calls == resolutions == []
+                elif mode in ('pool', 'profile', 'engine_url'):
+                    if mode == 'pool':
+                        boundary.engine.dispose()
+                    elif mode == 'profile':
+                        monkeypatch.setenv('TEST_DATABASE_PROFILE', 'github-runner-mysql')
+                    else:
+                        boundary.engine.url = boundary.engine.url.set(host='127.0.0.1')
+                    with pytest.raises(m.MigrationSafetyError):
+                        boundary.engine.connect()
+                    assert calls == resolutions == []
+                elif mode in ('multiple', 'public', 'dns_failure', 'wrong_dns',
+                              'wrong_peer', 'double_tcp'):
+                    with pytest.raises(m.MigrationSafetyError) as exc:
+                        boundary.engine.connect()
+                    assert 'SYNTHETIC_SECRET' not in str(exc.value)
+                    assert PASSWORD not in json.dumps(m.safe_failure(exc.value, m.MigrationRun()))
+                    assert len(calls) == (1 if mode == 'double_tcp' else 0)
+                    assert len(resolutions) == (0 if mode == 'wrong_dns' else 1)
+                else:
+                    if mode == 'driver_failure':
+                        failure = RuntimeError('SYNTHETIC_DRIVER_SECRET')
+                        failures.append(failure)
+                        with pytest.raises(RuntimeError) as exc:
+                            boundary.engine.connect()
+                        assert exc.value is failure  # Do not swallow a driver error.
+                        failures.clear()
+                        assert m._physical.get() is None and m._driver.get() is None
+                    for _ in range(2):
+                        connection = boundary.engine.connect()
+                        connection.invalidate()
+                        connection.close()
+                        rows[:] = [(socket.AF_INET, socket.SOCK_STREAM,
+                                    socket.IPPROTO_TCP, '', ('172.23.0.99', 3306))]
+                    assert boundary.engine.url.host == boundary.url.host == 'mysql'
+                    assert boundary.physical_connections == 2
+                    assert calls == [peer] * (3 if mode == 'driver_failure' else 2)
+                    assert len(resolutions) == 1
+                    assert boundary.peer.address == peer
+                    assert boundary.pool._invoke_creator is boundary.authorized_creator
+                assert m._physical.get() is None and m._driver.get() is None
+                assert m._engine_lease.get() is None
+            finally:
+                database.session.remove()
+                boundary.pool.dispose()
+
+
+@pytest.mark.parametrize('mode', [
+    'success', 'driver_failure', 'multiple', 'public', 'dns_failure', 'wrong_dns',
+    'wrong_peer', 'double_tcp', 'raw_tcp', 'raw_driver', 'direct_creator',
+    'pool', 'profile', 'engine_url',
+])
+def test_container_real_pool_path_with_fake_dns_and_tcp(mode):
+    # A fresh child avoids undoing either parent pytest NetworkBoundary layer.
+    code = ('import sys; sys.path.insert(0,' + repr(str(m.ROOT)) + '); '
+            'import pytest; from tests.test_mysql_migration_safety import container_engine_roundtrip; '
+            'p=pytest.MonkeyPatch(); '
+            '\ntry: container_engine_roundtrip(p,' + repr(mode) + ')\nfinally: p.undo()')
+    result = subprocess.run([sys.executable, '-I', '-B', '-c', code], cwd=m.ROOT,
+                            env={k: os.environ[k] for k in m.SYSTEM_ENV if k in os.environ},
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_container_parent_child_environment_and_safe_failure_protocol(monkeypatch):
+    for key, value in CONTAINER_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv('LLM_API_KEY', 'SYNTHETIC_DO_NOT_FORWARD')
+    failure = m.safe_failure(m.MigrationSafetyError('migration_io_denied'), m.MigrationRun())
+    launch = Mock(return_value=SimpleNamespace(
+        returncode=1, stdout=json.dumps(failure),
+        stderr='SYNTHETIC_PRIVATE_STDERR'))
+    monkeypatch.setattr(m.subprocess, 'run', launch)
+    assert m.launch() == failure
+    child_env = launch.call_args.kwargs['env']
+    assert all(child_env[key] == value for key, value in CONTAINER_ENV.items())
+    assert 'LLM_API_KEY' not in child_env and 'DATABASE_URL' not in child_env
+    assert PASSWORD not in ' '.join(launch.call_args.args[0])
+
+
+def test_container_invalid_profile_never_starts_child(monkeypatch):
+    for key, value in CONTAINER_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv('TEST_DATABASE_PROFILE', 'github-runner-mysql')
+    launch = Mock(side_effect=AssertionError('must not start child'))
+    monkeypatch.setattr(m.subprocess, 'run', launch)
+    with pytest.raises(RuntimeError):
+        m.launch()
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize('mutation', ['state', 'unknown', 'identity', 'attempt', 'data'])
+def test_container_cleanup_proofs_are_not_relaxed(catalog, monkeypatch, mutation):
+    run, data = catalog
+    for key, value in CONTAINER_ENV.items():
+        monkeypatch.setenv(key, value)
+    if mutation == 'state':
+        run.state = 'HEAD_VERIFIED'
+    elif mutation == 'unknown':
+        data.schema['unexpected'] = deepcopy(data.schema['users'])
+    elif mutation == 'identity':
+        data.identity = ('other', *data.identity[1:])
+    elif mutation == 'attempt':
+        run.boundary.attempts = 1
+    else:
+        data.data['alembic_version'] = (('other',),)
+    with pytest.raises(m.MigrationSafetyError):
+        run.authorize_cleanup()
+    assert not run.cleanup_authorized and data.drops == []

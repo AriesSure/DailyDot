@@ -1,5 +1,7 @@
 """Python-level test I/O guards; not an OS sandbox or CI authentication."""
 
+from contextvars import ContextVar
+from ipaddress import IPv4Address, IPv4Network
 import os
 from pathlib import Path
 import re
@@ -7,6 +9,8 @@ import socket
 import sqlite3
 import sqlite3.dbapi2
 import sys
+from threading import Lock
+from weakref import WeakKeyDictionary
 
 import pymysql
 import requests
@@ -14,6 +18,7 @@ from flask import current_app, has_app_context
 from sqlalchemy.engine import Engine, make_url
 
 from app.testing_database import (
+    _MYSQL_TARGETS,
     configure_testing_database,
     engine_url_matches_test_database_url,
     validate_testing_database_config,
@@ -21,13 +26,63 @@ from app.testing_database import (
 
 
 def mysql_ci_url(environ=None):
-    """Require the code-owned runner profile, independently of the supplied URL."""
+    """Require an explicit code-owned profile before validating its exact URL."""
     environ = os.environ if environ is None else environ
-    if environ.get('TEST_DATABASE_PROFILE') != 'github-runner-mysql':
+    profile = environ.get('TEST_DATABASE_PROFILE')
+    if not isinstance(profile, str) or profile not in _MYSQL_TARGETS:
         raise RuntimeError('mysql_ci_requires_runner_profile')
     config = {'TESTING': True}
     configure_testing_database(config, environ)
     return validate_testing_database_config(config)
+
+
+class _ContainerPeer:
+    """A cached endpoint is data, never authority to open a socket.
+
+    Owners must check their current DBAPI/Engine lease before every use.
+    Docker topology and network isolation are checked by the outer test runner.
+    """
+    def __init__(self, url):
+        self._url = url
+        self._address = None
+        self._lock = Lock()
+
+    @property
+    def url(self):
+        return self._url
+
+    @property
+    def address(self):
+        return self._address
+
+    def resolve(self, resolver):
+        with self._lock:
+            if self._address is None:
+                try:
+                    rows = resolver(self.url.host, self.url.port, socket.AF_INET,
+                                    socket.SOCK_STREAM, socket.IPPROTO_TCP, 0)
+                    addresses = set()
+                    for family, kind, proto, _, address in rows:
+                        if (family != socket.AF_INET or kind != socket.SOCK_STREAM
+                                or proto != socket.IPPROTO_TCP
+                                or type(address) is not tuple or len(address) != 2
+                                or address[1] != self.url.port):
+                            raise ValueError()
+                        ip = IPv4Address(address[0])
+                        private = any(ip in IPv4Network(net) for net in
+                                      ('10.0.0.0/8', '172.16.0.0/12',
+                                       '192.168.0.0/16'))
+                        if (not private or ip.is_loopback or ip.is_unspecified
+                                or ip.is_multicast or ip.is_reserved
+                                or str(ip) != address[0]):
+                            raise ValueError()
+                        addresses.add((str(ip), address[1]))
+                    if len(addresses) != 1:
+                        raise ValueError()
+                    self._address = addresses.pop()
+                except Exception:
+                    raise RuntimeError('mysql_ci_connection_failed') from None
+            return self._address
 
 
 def _local_file(filename):
@@ -88,6 +143,10 @@ def _coverage_sqlite_allowed(database, base, caller, uri):
 class NetworkBoundary:
     def __init__(self):
         self.attempts = []
+        self._engine_scope = ContextVar('network_engine_scope', default=None)
+        self._driver_scope = ContextVar('network_driver_scope', default=None)
+        self._bindings = WeakKeyDictionary()
+        self._bindings_lock = Lock()
 
     def deny(self, *args, **kwargs):
         self.attempts.append('forbidden_test_io')
@@ -99,8 +158,36 @@ class NetworkBoundary:
         except RuntimeError:
             return None
 
+    def _binding(self, engine, url):
+        with self._bindings_lock:
+            entry = self._bindings.get(engine)
+            if entry is None:
+                entry = (url, engine.pool, _ContainerPeer(url))
+                self._bindings[engine] = entry
+            if entry[0] != url or entry[1] is not engine.pool:
+                return self.deny()
+            return entry
+
+    def _container_state(self, url):
+        scope = self._driver_scope.get()
+        if (scope is None or scope != self._engine_scope.get()
+                or scope[1] != url or not self.engine_allowed(scope[0])):
+            return self.deny()
+        return self._binding(scope[0], url)[2]
+
     def tcp_allowed(self, address, sock=None):
         url = self.mysql_url()
+        scope = self._driver_scope.get()
+        if scope is not None and scope[1] != url:
+            return False
+        if url is not None and url.host == 'mysql':
+            peer = self._container_state(url)
+            target = peer.address if sock is not None else (url.host, url.port)
+            return (target is not None and address == target
+                    and (sock is None or (
+                        sock.family == socket.AF_INET
+                        and sock.type == socket.SOCK_STREAM
+                        and sock.proto in (0, socket.IPPROTO_TCP))))
         return (
             url is not None and isinstance(address, tuple) and len(address) == 2
             and address == (url.host, url.port)
@@ -128,6 +215,7 @@ class NetworkBoundary:
         original_connect = socket.socket.connect
         original_connect_ex = socket.socket.connect_ex
         original_create = socket.create_connection
+        original_dns = socket.getaddrinfo
         original_engine_connect = Engine.connect
         original_raw = Engine.raw_connection
         original_sqlite = sqlite3.dbapi2.connect
@@ -151,15 +239,43 @@ class NetworkBoundary:
                 return self.deny()
             return original_create(address, *args, **kwargs)
 
-        def engine_connect(engine, *args, **kwargs):
+        def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+            url = self.mysql_url()
+            scope = self._driver_scope.get()
+            if (url is None or (scope is not None and scope[1] != url)
+                    or (host, port) != (url.host, url.port)
+                    or family not in (0, socket.AF_INET)
+                    or type not in (0, socket.SOCK_STREAM)
+                    or proto not in (0, socket.IPPROTO_TCP) or flags != 0):
+                return self.deny()
+            address = (host, port)
+            if url.host == 'mysql':
+                address = self._container_state(url).resolve(original_dns)
+            return [(socket.AF_INET, socket.SOCK_STREAM,
+                     socket.IPPROTO_TCP, '', address)]
+
+        def with_engine(operation, engine, args, kwargs):
             if not self.engine_allowed(engine):
                 return self.deny()
-            return original_engine_connect(engine, *args, **kwargs)
+            url = self.mysql_url()
+            if (url is None or url.host != 'mysql'
+                    or engine.url == make_url('sqlite:///:memory:')):
+                return operation(engine, *args, **kwargs)
+            scope = self._engine_scope.get()
+            if scope is not None and scope != (engine, url):
+                return self.deny()
+            self._binding(engine, url)
+            token = self._engine_scope.set((engine, url))
+            try:
+                return operation(engine, *args, **kwargs)
+            finally:
+                self._engine_scope.reset(token)
+
+        def engine_connect(engine, *args, **kwargs):
+            return with_engine(original_engine_connect, engine, args, kwargs)
 
         def raw_connection(engine, *args, **kwargs):
-            if not self.engine_allowed(engine):
-                return self.deny()
-            return original_raw(engine, *args, **kwargs)
+            return with_engine(original_raw, engine, args, kwargs)
 
         def sqlite_connect(database, *args, **kwargs):
             if database != ':memory:':
@@ -183,14 +299,27 @@ class NetworkBoundary:
                 return self.deny()
             # Never include a driver's connection exception (or its credentials)
             # in the pytest traceback. A failed connection must still fail.
+            token = None
+            if url.host == 'mysql':
+                scope = self._engine_scope.get()
+                if scope is None or scope[1] != url:
+                    return self.deny()
+                token = self._driver_scope.set(scope)
             try:
                 return original_mysql(connection)
             except Exception:
                 raise RuntimeError('mysql_ci_connection_failed') from None
+            finally:
+                if token is not None:
+                    self._driver_scope.reset(token)
 
         patch.setattr(socket.socket, 'connect', connect)
         patch.setattr(socket.socket, 'connect_ex', connect_ex)
         patch.setattr(socket, 'create_connection', create_connection)
+        patch.setattr(socket, 'getaddrinfo', getaddrinfo)
+        for name in ('gethostbyname', 'gethostbyname_ex',
+                     'gethostbyaddr', 'getnameinfo'):
+            patch.setattr(socket, name, self.deny)
         patch.setattr(socket.socket, 'sendto', self.deny)
         patch.setattr(Engine, 'connect', engine_connect)
         patch.setattr(Engine, 'raw_connection', raw_connection)

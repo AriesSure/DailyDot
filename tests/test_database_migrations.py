@@ -358,3 +358,62 @@ assert 'CREATE TABLE cards' in sql and 'checkin_time TIME' in sql
 assert 'UNIQUE (checkin_date, habit_id)' in sql
 assert 'CREATE INDEX ix_todos_event' in sql and 'UPDATE todos SET completed=false' in sql
 """)
+
+
+def test_report_forward_from_gate_preserves_every_existing_row_and_repeats():
+    child(FLOW + """
+from app.models import Conversation, ChatTurn, ChatMessage, ReportTask
+with v.create_temporary_sqlite_target() as t, v.SQLiteBoundary(t):
+    app=v.create_minimal_migration_app(t)
+    with app.app_context():
+        command.upgrade(config(), v.GATE_REVISION)
+        db.session.add(User(id=1,username='weekly',email='weekly@example.invalid'))
+        db.session.flush()
+        db.session.add(Habit(id=11,user_id=1,habit_name='read',icon='book'))
+        db.session.add(Conversation(id='a'*32,user_id=1,title='历史会话'))
+        db.session.flush()
+        db.session.add(Record(id=21,habit_id=11,checkin_date=__import__('datetime').date(2026,11,9)))
+        db.session.add(ChatTurn(id=31,conversation_id='a'*32,turn_no=1,
+            client_request_id='b'*32,request_digest='c'*64,status='completed'))
+        db.session.flush()
+        db.session.add(ChatMessage(turn_id=31,position=0,role='user',content='历史消息'))
+        db.session.commit(); db.session.remove()
+    assert v.admit_migration_target(t)=='GATE'
+    with sqlite3.connect(str(t.path)) as c:
+        tables=[r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name!='alembic_version'")]
+        before={name:c.execute('SELECT * FROM '+name).fetchall() for name in tables}
+    v.run_alembic_upgrade(t,app)
+    assert v.admit_migration_target(t)=='HEAD'
+    with sqlite3.connect(str(t.path)) as c:
+        assert all(c.execute('SELECT * FROM '+name).fetchall()==rows for name,rows in before.items())
+        assert c.execute('SELECT * FROM report_tasks').fetchall()==[]
+        complete=tuple(c.iterdump())
+    v.run_alembic_upgrade(t,app)
+    with sqlite3.connect(str(t.path)) as c:
+        assert tuple(c.iterdump())==complete
+""")
+
+
+def test_report_mysql_ddl_and_downgrade_offline():
+    child(FLOW + """
+import io
+migration=ScriptDirectory.from_config(config()).get_revision(v.HEAD_REVISION).module
+output=io.StringIO()
+with Operations.context(MigrationContext.configure(dialect_name='mysql',
+        opts={'as_sql':True,'literal_binds':True,'output_buffer':output})):
+    with patch.object(migration,'validate_previous_schema'):
+        migration.upgrade()
+sql=output.getvalue()
+assert 'ENGINE=InnoDB' in sql and 'CREATE TABLE report_tasks' in sql
+assert 'uq_report_tasks_request' in sql and 'ON DELETE RESTRICT' in sql
+assert 'ck_report_tasks_status' in sql and 'ck_report_tasks_source' in sql
+assert 'ix_report_tasks_owner_created' in sql and 'ix_report_tasks_owner_period_status' in sql
+with patch.object(migration.op,'execute') as ddl:
+    try:
+        migration.downgrade()
+    except RuntimeError as error:
+        assert str(error)=='forward_migration_downgrade_requires_backup_restore'
+    else:
+        raise AssertionError('unsafe downgrade accepted')
+    ddl.assert_not_called()
+""")

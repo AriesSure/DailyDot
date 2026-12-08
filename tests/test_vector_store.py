@@ -232,3 +232,60 @@ class TestNormalizeRows:
         """Inf input raises ValueError."""
         with pytest.raises(ValueError, match="NaN or Inf"):
             _normalize_rows(np.array([[float("inf"), 1.0]], dtype=float))
+
+
+class TestSearchInputBoundary:
+    @pytest.mark.parametrize("query", ["", " ", "\t", "\n", "\u3000\xa0\t"])
+    def test_blank_skips_encode(self, store, monkeypatch, query):
+        from unittest.mock import Mock
+        spy = Mock(wraps=store.model.encode)
+        monkeypatch.setattr(store.model, "encode", spy)
+        assert store.search(query) == []
+        spy.assert_not_called()
+
+    @pytest.mark.parametrize("query", [None, 1, 1.5, True, False, [], {}])
+    def test_invalid_query_skips_encode(self, store, monkeypatch, query):
+        from unittest.mock import Mock
+        spy = Mock(wraps=store.model.encode)
+        monkeypatch.setattr(store.model, "encode", spy)
+        with pytest.raises(ValueError, match="Query must be a string"):
+            store.search(query)
+        spy.assert_not_called()
+
+    @pytest.mark.parametrize("query", ["每天跑步", "Read daily", "每天 practice English", "  跑步  "])
+    def test_valid_query_is_encoded_unchanged(self, store, monkeypatch, query):
+        from unittest.mock import Mock
+        spy = Mock(wraps=store.model.encode)
+        monkeypatch.setattr(store.model, "encode", spy)
+        assert len(store.search(query)) == len(_SMALL_TEMPLATES)
+        spy.assert_called_once_with([query], show_progress_bar=False)
+
+    @pytest.mark.parametrize("k", [1.5, "5", None, True, False])
+    def test_invalid_k_skips_encode(self, store, monkeypatch, k):
+        from unittest.mock import Mock
+        spy = Mock(wraps=store.model.encode)
+        monkeypatch.setattr(store.model, "encode", spy)
+        with pytest.raises(TypeError, match="k must be an integer"):
+            store.search("跑步", k=k)
+        spy.assert_not_called()
+
+    @pytest.mark.parametrize("k", [0, -1, 1, 5, 100])
+    def test_integer_k_contract(self, store, monkeypatch, k):
+        from unittest.mock import Mock
+        spy = Mock(wraps=store.model.encode)
+        monkeypatch.setattr(store.model, "encode", spy)
+        result = store.search("跑步", k=k)
+        assert len(result) == min(max(k, 0), len(_SMALL_TEMPLATES))
+        assert spy.call_count == int(k > 0)
+
+    @pytest.mark.parametrize(("query", "k", "error"), [
+        (None, None, ValueError), (None, 0, ValueError),
+        ("", None, TypeError), ("\u3000", True, TypeError),
+    ])
+    def test_type_checks_precede_empty_conditions(self, store, monkeypatch, query, k, error):
+        from unittest.mock import Mock
+        spy = Mock(wraps=store.model.encode)
+        monkeypatch.setattr(store.model, "encode", spy)
+        with pytest.raises(error):
+            store.search(query, k=k)
+        spy.assert_not_called()

@@ -38,7 +38,7 @@ def send(client, **options):
 
 @pytest.mark.parametrize('base', [t.BASE, t.BASE + '/'])
 def test_approved_configuration(base):
-    assert t.configuration({'LLM_API_KEY': KEY, 'LLM_BASE_URL': base, 'LLM_MODEL': t.MODEL}) == KEY
+    assert t.configuration({'LLM_API_KEY': KEY, 'LLM_BASE_URL': base, 'AGENT_LLM_MODEL': t.MODEL}) == KEY
 
 
 @pytest.mark.parametrize('field,value', [
@@ -46,10 +46,10 @@ def test_approved_configuration(base):
     ('LLM_BASE_URL', 'https://127.0.0.1'), ('LLM_BASE_URL', t.BASE + ':444'),
     ('LLM_BASE_URL', 'https://a:b@api.deepseek.com'), ('LLM_BASE_URL', t.BASE + '?x=y'),
     ('LLM_BASE_URL', t.BASE + '#fragment'), ('LLM_BASE_URL', t.BASE + '/v1'),
-    ('LLM_BASE_URL', t.BASE + '/./'), ('LLM_MODEL', 'deepseek-chat'), ('LLM_API_KEY', ''),
+    ('LLM_BASE_URL', t.BASE + '/./'), ('AGENT_LLM_MODEL', 'deepseek-chat'), ('LLM_API_KEY', ''),
 ])
 def test_bad_configuration_has_no_client_or_send(monkeypatch, field, value):
-    for name, item in {'LLM_API_KEY': KEY, 'LLM_BASE_URL': t.BASE, 'LLM_MODEL': t.MODEL}.items():
+    for name, item in {'LLM_API_KEY': KEY, 'LLM_BASE_URL': t.BASE, 'AGENT_LLM_MODEL': t.MODEL}.items():
         monkeypatch.setenv(name, item)
     monkeypatch.setenv(field, value)
     constructor = Mock(side_effect=AssertionError('client must not exist'))
@@ -124,11 +124,15 @@ def test_copy_retains_guard_and_cannot_change_target_model_or_timeouts():
             send(client, base_url='https://private.invalid')
         with pytest.raises(Exception):
             client.chat.completions.create(model='other', messages=[])
+        with pytest.raises(Exception) as exc:
+            client.with_options(timeout=999, max_retries=0).chat.completions.create(
+                model=t.MODEL, messages=[], extra_body={'model': 'deepseek-chat'})
+        assert t.error_code(exc.value) == 'agent_target_denied'
         assert budget.sends == len(seen) == 1
 
 
 def test_default_factory_ignores_proxy_and_environment_ca(monkeypatch):
-    for name, value in {'LLM_API_KEY': KEY, 'LLM_MODEL': t.MODEL, 'LLM_BASE_URL': t.BASE,
+    for name, value in {'LLM_API_KEY': KEY, 'AGENT_LLM_MODEL': t.MODEL, 'LLM_BASE_URL': t.BASE,
                         'HTTPS_PROXY': 'http://127.0.0.1:1', 'ALL_PROXY': 'http://127.0.0.1:2',
                         'SSL_CERT_FILE': 'missing-env-ca.pem', 'SSL_CERT_DIR': 'missing-env-ca'}.items():
         monkeypatch.setenv(name, value)
@@ -200,7 +204,7 @@ def test_response_limit(headers, data):
 def test_real_default_agent_path_shared_budget_and_resource_closure(logged, monkeypatch, history):
     monkeypatch.setenv('LLM_API_KEY', KEY)
     monkeypatch.setenv('LLM_BASE_URL', t.BASE)
-    monkeypatch.setenv('LLM_MODEL', t.MODEL)
+    monkeypatch.setenv('AGENT_LLM_MODEL', t.MODEL)
     requests, budgets, closes = [], [], []
     original_budget = t.Budget
 
@@ -236,7 +240,7 @@ def test_real_default_agent_path_shared_budget_and_resource_closure(logged, monk
 
 def test_default_path_deadline_closes_turn_failed_and_never_retries(logged, monkeypatch):
     from uuid import uuid4
-    for name, value in {'LLM_API_KEY': KEY, 'LLM_BASE_URL': t.BASE, 'LLM_MODEL': t.MODEL}.items():
+    for name, value in {'LLM_API_KEY': KEY, 'LLM_BASE_URL': t.BASE, 'AGENT_LLM_MODEL': t.MODEL}.items():
         monkeypatch.setenv(name, value)
     now, requests = [0], []
     budget = t.Budget(clock=lambda: now[0])
@@ -258,7 +262,7 @@ def test_default_path_deadline_closes_turn_failed_and_never_retries(logged, monk
 
 
 def test_default_answer_uses_one_budget_for_all_six_decisions(logged, monkeypatch):
-    for name, value in {'LLM_API_KEY': KEY, 'LLM_BASE_URL': t.BASE, 'LLM_MODEL': t.MODEL}.items():
+    for name, value in {'LLM_API_KEY': KEY, 'LLM_BASE_URL': t.BASE, 'AGENT_LLM_MODEL': t.MODEL}.items():
         monkeypatch.setenv(name, value)
     budget, requests = t.Budget(), []
     monkeypatch.setattr(t, 'Budget', lambda: budget)
@@ -276,7 +280,7 @@ def test_default_answer_uses_one_budget_for_all_six_decisions(logged, monkeypatc
 
 def test_default_sdk_failure_logs_and_result_are_safe(logged, monkeypatch, caplog):
     import logging
-    for name, value in {'LLM_API_KEY': KEY, 'LLM_BASE_URL': t.BASE, 'LLM_MODEL': t.MODEL}.items():
+    for name, value in {'LLM_API_KEY': KEY, 'LLM_BASE_URL': t.BASE, 'AGENT_LLM_MODEL': t.MODEL}.items():
         monkeypatch.setenv(name, value)
     count = []
 
@@ -291,3 +295,42 @@ def test_default_sdk_failure_logs_and_result_are_safe(logged, monkeypatch, caplo
     assert len(count) == 1
     assert KEY not in json.dumps(result) + caplog.text
     assert 'private body' not in json.dumps(result) + caplog.text
+
+
+@pytest.mark.parametrize('legacy_model', ['deepseek-chat', 'legacy-test-model'])
+@pytest.mark.parametrize('agent_model', [None, 'deepseek-flash'])
+def test_model_configuration_isolation_and_fixed_request(monkeypatch, legacy_model, agent_model):
+    monkeypatch.setenv('LLM_API_KEY', KEY)
+    monkeypatch.setenv('LLM_BASE_URL', t.BASE)
+    monkeypatch.setenv('LLM_MODEL', legacy_model)
+    if agent_model is None:
+        monkeypatch.delenv('AGENT_LLM_MODEL', raising=False)
+    else:
+        monkeypatch.setenv('AGENT_LLM_MODEL', agent_model)
+    seen = []
+
+    def backend(transport, request):
+        seen.append(json.loads(request.content)['model'])
+        return httpx2.Response(200, json=completion())
+
+    monkeypatch.setattr(httpx2.HTTPTransport, 'handle_request', backend)
+    with t.agent_client() as (client, budget):
+        assert send(client).choices[0].message.content == 'done'
+        assert budget.sends == 1
+    assert seen == ['deepseek-flash']
+
+
+@pytest.mark.parametrize('model', ['deepseek-chat', 'other-model', ''])
+def test_invalid_agent_model_never_falls_back_or_creates_client(monkeypatch, model):
+    monkeypatch.setenv('LLM_API_KEY', KEY)
+    monkeypatch.setenv('LLM_BASE_URL', t.BASE)
+    monkeypatch.setenv('LLM_MODEL', 'deepseek-flash')  # Must not rescue invalid Agent configuration.
+    monkeypatch.setenv('AGENT_LLM_MODEL', model)
+    constructor, backend = Mock(), Mock()
+    monkeypatch.setattr(t, 'OpenAI', constructor)
+    monkeypatch.setattr(httpx2, 'HTTPTransport', backend)
+    with pytest.raises(t.TransportError, match='^agent_transport_config_invalid$'):
+        with t.agent_client():
+            pytest.fail('invalid Agent model admitted')
+    constructor.assert_not_called()
+    backend.assert_not_called()
